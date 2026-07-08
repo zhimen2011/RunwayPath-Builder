@@ -1,0 +1,42 @@
+# 可执行文件
+*.exe
+*.out
+*.app
+
+# PyInstaller 打包目录
+/dist/
+/build/
+*.spec
+
+# Python 编译文件
+__pycache__/
+*.py[cod]
+*.pyo
+
+# 测试缓存
+.pytest_cache/
+
+# 运行产物与 SQLite 临时日志
+/output/
+/database/
+*.sqlite-wal
+*.sqlite-shm
+
+# 本地业务验收样例（不提交）
+/examples/
+
+# 本地 Agent 配置/运行文件
+.agents/
+
+# 虚拟环境
+venv/
+.venv/
+env/
+
+# IDE 配置
+.vscode/
+.idea/
+
+# 系统文件
+.DS_Store
+Thumbs.db
