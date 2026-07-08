@@ -139,44 +139,7 @@ class RunwayPathAreaTest(unittest.TestCase):
         self.assertAlmostEqual(area.centerline[0].lat, expected.lat)
         self.assertAlmostEqual(area.centerline[0].lon, expected.lon)
 
-    def test_departure_area_uses_explicit_der_only_for_displaced_threshold_within_3m(self):
-        departure_runway = RunwayRecord(
-            airport_icao="ZABC",
-            runway_id="9",
-            latitude=0.0,
-            longitude=0.0,
-            bearing=90.0,
-        )
-        der_runway = RunwayRecord(
-            airport_icao="ZABC",
-            runway_id="27",
-            latitude=0.0,
-            longitude=0.0,
-            bearing=270.0,
-            threshold_displacement_m=300.0,
-        )
-        calculated = destination_point(0.0, 0.0, 90.0, 300.0)
-        explicit = destination_point(calculated.lat, calculated.lon, 0.0, 2.0)
-        context = DepartureRunwayContext(
-            departure_runway=departure_runway,
-            der_runway=der_runway,
-            explicit_der_candidates=(
-                DerCandidateRecord("ZABC", "9", "DER09", explicit.lat, explicit.lon),
-            ),
-        )
-
-        area = build_departure_path_area(
-            context,
-            PathAreaParameters(length_m=500.0, step_m=500.0),
-        )
-
-        self.assertEqual(area.der_source, DER_SOURCE_EXPLICIT_WITHIN_TOLERANCE)
-        self.assertEqual(area.explicit_der_identifier, "DER09")
-        self.assertLessEqual(area.explicit_der_distance_m, 3.0)
-        self.assertAlmostEqual(area.der_start.lat, explicit.lat)
-        self.assertAlmostEqual(area.der_start.lon, explicit.lon)
-
-    def test_departure_area_rejects_explicit_der_when_displaced_threshold_differs_over_3m(self):
+    def test_departure_area_uses_explicit_der_only_for_displaced_threshold_within_5m(self):
         departure_runway = RunwayRecord(
             airport_icao="ZABC",
             runway_id="9",
@@ -207,9 +170,46 @@ class RunwayPathAreaTest(unittest.TestCase):
             PathAreaParameters(length_m=500.0, step_m=500.0),
         )
 
+        self.assertEqual(area.der_source, DER_SOURCE_EXPLICIT_WITHIN_TOLERANCE)
+        self.assertEqual(area.explicit_der_identifier, "DER09")
+        self.assertLessEqual(area.explicit_der_distance_m, 5.0)
+        self.assertAlmostEqual(area.der_start.lat, explicit.lat)
+        self.assertAlmostEqual(area.der_start.lon, explicit.lon)
+
+    def test_departure_area_rejects_explicit_der_when_displaced_threshold_differs_over_5m(self):
+        departure_runway = RunwayRecord(
+            airport_icao="ZABC",
+            runway_id="9",
+            latitude=0.0,
+            longitude=0.0,
+            bearing=90.0,
+        )
+        der_runway = RunwayRecord(
+            airport_icao="ZABC",
+            runway_id="27",
+            latitude=0.0,
+            longitude=0.0,
+            bearing=270.0,
+            threshold_displacement_m=300.0,
+        )
+        calculated = destination_point(0.0, 0.0, 90.0, 300.0)
+        explicit = destination_point(calculated.lat, calculated.lon, 0.0, 6.0)
+        context = DepartureRunwayContext(
+            departure_runway=departure_runway,
+            der_runway=der_runway,
+            explicit_der_candidates=(
+                DerCandidateRecord("ZABC", "9", "DER09", explicit.lat, explicit.lon),
+            ),
+        )
+
+        area = build_departure_path_area(
+            context,
+            PathAreaParameters(length_m=500.0, step_m=500.0),
+        )
+
         self.assertEqual(area.der_source, DER_SOURCE_EXPLICIT_REJECTED)
         self.assertEqual(area.explicit_der_identifier, "DER09")
-        self.assertGreater(area.explicit_der_distance_m, 3.0)
+        self.assertGreater(area.explicit_der_distance_m, 5.0)
         self.assertAlmostEqual(area.der_start.lat, calculated.lat)
         self.assertAlmostEqual(area.der_start.lon, calculated.lon)
 

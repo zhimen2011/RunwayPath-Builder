@@ -9,7 +9,10 @@ from openpyxl import Workbook
 from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
 from openpyxl.utils import get_column_letter
 
-from runway_path_builder.services.obstacle_check import AirportObstacleCheckResult
+from runway_path_builder.services.obstacle_check import (
+    AirportObstacleCheckResult,
+    der_rejected_review_note,
+)
 
 
 RESULT_HEADERS = [
@@ -89,12 +92,16 @@ def _write_control_obstacles(sheet, result: AirportObstacleCheckResult) -> None:
 
     current_row = 1
     for runway_id, scenario_id, uses_offset in _control_blocks(result):
-        checks = [
+        block_checks = [
             check
             for check in result.checks
             if check.runway_id == runway_id
             and check.scenario_id == scenario_id
-            and check.is_intruding
+        ]
+        checks = [
+            check
+            for check in block_checks
+            if check.is_intruding
         ]
         current_row = _write_control_block(
             sheet,
@@ -102,10 +109,11 @@ def _write_control_obstacles(sheet, result: AirportObstacleCheckResult) -> None:
             runway_id,
             uses_offset,
             checks,
+            _control_block_der_warning(result, runway_id, scenario_id, block_checks),
         )
 
     if current_row == 1:
-        _write_control_block(sheet, current_row, "未选择跑道", False, [])
+        _write_control_block(sheet, current_row, "未选择跑道", False, [], "")
 
 
 def _control_blocks(result: AirportObstacleCheckResult) -> list[tuple[str, str, bool]]:
@@ -129,12 +137,32 @@ def _control_blocks(result: AirportObstacleCheckResult) -> list[tuple[str, str, 
     return blocks
 
 
+def _control_block_der_warning(
+    result: AirportObstacleCheckResult,
+    runway_id: str,
+    scenario_id: str,
+    checks: list[Any],
+) -> str:
+    for check in checks:
+        if check.der_warning_note:
+            return check.der_warning_note
+    for area in result.areas:
+        if area.runway_id != runway_id or area.scenario_id != scenario_id:
+            continue
+        return der_rejected_review_note(
+            str(getattr(area, "der_source", "")),
+            getattr(area, "explicit_der_distance_m", None),
+        )
+    return ""
+
+
 def _write_control_block(
     sheet,
     start_row: int,
     runway_id: str,
     uses_offset: bool,
     checks: list[Any],
+    der_warning_note: str,
 ) -> int:
     title = f"{runway_id}跑道"
     if uses_offset:
@@ -161,10 +189,14 @@ def _write_control_block(
 
     data_row = header_row + 1
     if not checks:
-        values = ["", "无控制障碍物", "", "", ""]
+        values = ["", "无控制障碍物", "", "", der_warning_note]
         for column, value in enumerate(values, start=1):
             cell = sheet.cell(data_row, column, value)
-            cell.alignment = Alignment(horizontal="center", vertical="center")
+            cell.alignment = Alignment(
+                horizontal="center",
+                vertical="center",
+                wrap_text=column == 5,
+            )
             cell.border = THIN_BORDER
         return data_row + 4
 

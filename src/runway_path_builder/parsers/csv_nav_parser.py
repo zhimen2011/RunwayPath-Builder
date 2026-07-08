@@ -11,6 +11,7 @@ from typing import Any
 
 from runway_path_builder.parsers.nav_records import (
     AirportRecord,
+    DerCandidateRecord,
     DepartureRunwayContext,
     RunwayRecord,
 )
@@ -24,7 +25,7 @@ from runway_path_builder.utils.units import FEET_TO_METERS
 from runway_path_builder.services.geometry import haversine_m, validate_lat_lon
 
 
-TARGET_TABLES = {"Airports", "Runways"}
+TARGET_TABLES = {"Airports", "Runways", "Procedures"}
 
 
 @dataclass(frozen=True)
@@ -44,6 +45,7 @@ class CsvNavParser:
         self.csv_path = require_existing_file(csv_path, "CSV 导航数据库")
         self._airports: dict[str, AirportRecord] | None = None
         self._runways: dict[str, list[RunwayRecord]] | None = None
+        self._explicit_ders: dict[tuple[str, str], tuple[DerCandidateRecord, ...]] | None = None
         self._issues: list[CsvNavParseIssue] | None = None
 
     def __enter__(self) -> "CsvNavParser":
@@ -55,13 +57,14 @@ class CsvNavParser:
 
     def connect(self) -> None:
         """Load the CSV sections needed by the application."""
-        if self._airports is None or self._runways is None:
+        if self._airports is None or self._runways is None or self._explicit_ders is None:
             self._load()
 
     def close(self) -> None:
         """Release parsed CSV data."""
         self._airports = None
         self._runways = None
+        self._explicit_ders = None
         self._issues = None
 
     def get_airport(self, icao: str) -> AirportRecord:
@@ -134,9 +137,17 @@ class CsvNavParser:
                 f"缺少相反跑道 {der_id}，无法确定离地端 DER 坐标"
             ) from exc
 
+        explicit_der_candidates = ()
+        if der_runway.threshold_displacement_m and der_runway.threshold_displacement_m > 0.0:
+            explicit_der_candidates = self._explicit_der_candidates(
+                departure_runway.airport_icao,
+                departure_runway.runway_id,
+            )
+
         return DepartureRunwayContext(
             departure_runway=departure_runway,
             der_runway=der_runway,
+            explicit_der_candidates=explicit_der_candidates,
         )
 
     @property
@@ -151,17 +162,33 @@ class CsvNavParser:
             raise RuntimeError("CSV 导航数据库未加载")
         return self._runways
 
+    @property
+    def _explicit_ders_by_airport_runway(self) -> dict[tuple[str, str], tuple[DerCandidateRecord, ...]]:
+        if self._explicit_ders is None:
+            raise RuntimeError("CSV navigation database is not loaded")
+        return self._explicit_ders
+
     def _ensure_loaded(self) -> None:
-        if self._airports is None or self._runways is None:
+        if self._airports is None or self._runways is None or self._explicit_ders is None:
             self.connect()
+
+    def _explicit_der_candidates(
+        self,
+        airport_icao: str,
+        runway_id: str,
+    ) -> tuple[DerCandidateRecord, ...]:
+        key = (normalize_airport_icao(airport_icao), normalize_runway_id(runway_id))
+        return self._explicit_ders_by_airport_runway.get(key, ())
 
     def _load(self) -> None:
         airports: dict[str, AirportRecord] = {}
         runways: dict[str, list[RunwayRecord]] = {}
+        explicit_ders: dict[tuple[str, str], list[DerCandidateRecord]] = {}
         issues: list[CsvNavParseIssue] = []
         rows_by_table: dict[str, list[tuple[int, list[str], list[str]]]] = {
             "Airports": [],
             "Runways": [],
+            "Procedures": [],
         }
         pending_table: str | None = None
         active_table: str | None = None
@@ -203,11 +230,21 @@ class CsvNavParser:
             except (KeyError, ValueError) as exc:
                 issues.append(CsvNavParseIssue("Runways", line_number, str(exc), tuple(row)))
 
+        for line_number, row_headers, row in rows_by_table["Procedures"]:
+            try:
+                _add_explicit_der_candidate(row, row_headers, explicit_ders)
+            except (KeyError, ValueError) as exc:
+                issues.append(CsvNavParseIssue("Procedures", line_number, str(exc), tuple(row)))
+
         for airport_icao, airport_runways in list(runways.items()):
             runways[airport_icao] = _deduplicate_runways(airport_runways)
 
         self._airports = airports
         self._runways = runways
+        self._explicit_ders = {
+            key: tuple(candidates)
+            for key, candidates in explicit_ders.items()
+        }
         self._issues = issues
 
 
@@ -269,6 +306,40 @@ def _add_runway(
     runways.setdefault(airport_icao, []).append(runway)
 
 
+def _add_explicit_der_candidate(
+    row: list[str],
+    headers: list[str],
+    explicit_ders: dict[tuple[str, str], list[DerCandidateRecord]],
+) -> None:
+    values = _row_dict(headers, row)
+    fix_identifier = str(values.get("Fix", "")).strip().upper()
+    runway_text = values.get("Runway", "")
+    try:
+        runway_id = normalize_runway_id(runway_text)
+    except ValueError:
+        return
+    if fix_identifier not in _der_candidate_identifiers(runway_id):
+        return
+
+    airport_icao = normalize_airport_icao(values.get("Airport", ""))
+    latitude = parse_dms_coordinate(values["FixLatitude"])
+    longitude = parse_dms_coordinate(values["FixLongitude"])
+    candidate = DerCandidateRecord(
+        airport_icao=airport_icao,
+        runway_id=runway_id,
+        identifier=fix_identifier,
+        latitude=latitude,
+        longitude=longitude,
+    )
+    candidates = explicit_ders.setdefault((airport_icao, runway_id), [])
+    candidate_key = (candidate.identifier, candidate.latitude, candidate.longitude)
+    if candidate_key not in {
+        (existing.identifier, existing.latitude, existing.longitude)
+        for existing in candidates
+    }:
+        candidates.append(candidate)
+
+
 def _deduplicate_runways(runways: list[RunwayRecord]) -> list[RunwayRecord]:
     """Keep one runway threshold per identifier.
 
@@ -290,6 +361,17 @@ def _deduplicate_runways(runways: list[RunwayRecord]) -> list[RunwayRecord]:
 def _row_dict(headers: list[str], row: list[str]) -> dict[str, str]:
     padded_row = [*row, *([""] * max(0, len(headers) - len(row)))]
     return dict(zip(headers, padded_row))
+
+
+def _der_candidate_identifiers(runway_id: str) -> set[str]:
+    normalized = normalize_runway_id(runway_id)
+    suffix = normalized[-1] if normalized[-1].isalpha() else ""
+    number_text = normalized[:-1] if suffix else normalized
+    number = int(number_text)
+    return {
+        f"DER{number}{suffix}",
+        f"DER{number:02d}{suffix}",
+    }
 
 
 def parse_dms_coordinate(value: str) -> float:

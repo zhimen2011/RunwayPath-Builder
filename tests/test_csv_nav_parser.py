@@ -36,6 +36,15 @@ ZGSZ,RW05,1, , ,M,50.49,8202,N22-38-10.70,E113-48-21.33, ,11,    ,,
 ZGSZ,RW05,2, , ,M,50.01,8202,N22-38-10.70,E113-48-21.33, ,12,    ,,
 ZABC,RW09,B, , ,M,89.91,8002,S06-34-08.05,W146-42-54.88, ,240,    ,,
 ZABC,RW27,B, , ,M,269.91,8002,S06-34-14.92,W146-44-14.06, ,220,    ,,
+
+Procedures
+-------------------------
+Airport,Ident,RevCode,Custom,ViaType,Runway,TransAlt,Fix,FixType,FixLatitude,FixLongitude,TurnDir,PathTerm,OverFly,MissedApproach,Cs/Hd
+ZGSZ,SID1,B, ,SIDCR,15,,DER15,WPT,N22-37-32.13,E113-49-05.32, ,CF,Y, ,153.01
+ZGSZ,SID2,B, ,SIDCR,15,,DER15,WPT,N22-37-32.13,E113-49-05.32, ,CF,Y, ,153.01
+ZGSZ,SID3,B, ,SIDCR,15,,DER33,WPT,N00-00-00.00,E000-00-00.00, ,CF,Y, ,153.01
+ZGSZ,SID4,B, ,SIDCR,15,,DERBY,WPT,N01-00-00.00,E001-00-00.00, ,CF,Y, ,153.01
+ZABC,SID1,B, ,SIDCR,09,,DER09,WPT,S06-34-14.92,W146-44-14.06, ,CF,Y, ,89.91
 """
 
 
@@ -94,6 +103,24 @@ class CsvNavParserTest(unittest.TestCase):
         self.assertAlmostEqual(context.der_runway.longitude, 113.8181444444)
         self.assertAlmostEqual(context.der_runway.bearing, 333.01)
         self.assertAlmostEqual(context.der_runway.threshold_displacement_m, 656 * 0.3048)
+
+    def test_get_departure_context_reads_explicit_der_candidates_from_procedures(self):
+        with CsvNavParser(self.csv_path) as parser:
+            context = parser.get_departure_runway_context("ZGSZ", "15")
+
+        self.assertEqual(len(context.explicit_der_candidates), 1)
+        candidate = context.explicit_der_candidates[0]
+        self.assertEqual(candidate.airport_icao, "ZGSZ")
+        self.assertEqual(candidate.runway_id, "15")
+        self.assertEqual(candidate.identifier, "DER15")
+        self.assertAlmostEqual(candidate.latitude, 22.6255916667)
+        self.assertAlmostEqual(candidate.longitude, 113.8181444444)
+
+    def test_get_departure_context_ignores_explicit_der_without_displacement(self):
+        with CsvNavParser(self.csv_path) as parser:
+            context = parser.get_departure_runway_context("ZABC", "09")
+
+        self.assertEqual(context.explicit_der_candidates, ())
 
     def test_finds_only_airports_with_nearby_runway_ends(self):
         with CsvNavParser(self.csv_path) as parser:

@@ -475,6 +475,9 @@ def _write_runway_polar_summary(sheet, result: ManualRunwayPolarFtBatchResult) -
         ("障碍物海拔高度（ft）", round(result.elevation_ft, 2)),
         ("重要提示", MANUAL_FT_REVIEW_NOTE),
     ]
+    der_warning = _manual_ft_batch_der_warning_summary(result)
+    if der_warning:
+        rows.append(("DER提示", der_warning))
     for row in rows:
         sheet.append(row)
     _style_sheet(sheet)
@@ -618,6 +621,9 @@ def _write_reference_polar_summary(sheet, result: ManualReferencePolarFtBatchRes
         ("障碍物海拔高度（ft）", round(result.elevation_ft, 2)),
         ("重要提示", MANUAL_FT_REVIEW_NOTE),
     ]
+    der_warning = _manual_ft_batch_der_warning_summary(result)
+    if der_warning:
+        rows.append(("DER提示", der_warning))
     for row in rows:
         sheet.append(row)
     _style_sheet(sheet)
@@ -956,7 +962,7 @@ def _style_sheet(sheet) -> None:
 
 
 def _manual_ft_summary_rows(result: NearbyAirportManualFtSearchResult) -> list[tuple[str, str]]:
-    return [
+    rows = [
         ("项目", "数值"),
         ("障碍物所在的机场", _manual_ft_airports_summary(result)),
         ("命中跑道及跑道末端高度", _manual_ft_runway_end_summary(result)),
@@ -964,6 +970,10 @@ def _manual_ft_summary_rows(result: NearbyAirportManualFtSearchResult) -> list[t
         ("障碍物距跑道末端距离", _manual_ft_distance_summary(result)),
         ("重要提示", MANUAL_FT_REVIEW_NOTE),
     ]
+    der_warning = _manual_ft_der_warning_summary(result)
+    if der_warning:
+        rows.append(("DER提示", der_warning))
+    return rows
 
 
 def _manual_ft_summary_lines(result: NearbyAirportManualFtSearchResult) -> list[str]:
@@ -1010,6 +1020,37 @@ def _manual_ft_distance_summary(result: NearbyAirportManualFtSearchResult) -> st
         f"{_manual_ft_match_label(match)}: {match.check.along_track_m:.2f} m"
         for match in hits
     )
+
+
+def _manual_ft_der_warning_summary(result: NearbyAirportManualFtSearchResult) -> str:
+    warnings: list[str] = []
+    seen: set[str] = set()
+    for match in _manual_ft_all_hits(result):
+        warning = match.check.der_warning_note
+        if not warning:
+            continue
+        line = f"{_manual_ft_match_label(match)}: {warning}"
+        if line not in seen:
+            warnings.append(line)
+            seen.add(line)
+    return "\n".join(warnings)
+
+
+def _manual_ft_batch_der_warning_summary(result) -> str:
+    warnings: list[str] = []
+    seen: set[str] = set()
+    for point_result in result.point_results:
+        point = point_result.source_point
+        search_result = point_result.search_result
+        for match in [*search_result.matches, *search_result.manual_reviews]:
+            warning = match.check.der_warning_note
+            if not warning:
+                continue
+            line = f"{point.label} {match.airport_icao} RWY{match.check.runway_id}: {warning}"
+            if line not in seen:
+                warnings.append(line)
+                seen.add(line)
+    return "\n".join(warnings)
 
 
 def _manual_ft_match_label(match) -> str:

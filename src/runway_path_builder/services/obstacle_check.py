@@ -29,6 +29,7 @@ from runway_path_builder.services.eosid_route_area import (
     build_eosid_route_area,
 )
 from runway_path_builder.services.runway_path_area import (
+    DER_SOURCE_EXPLICIT_REJECTED,
     PathAreaParameters,
     RunwayPathArea,
     build_departure_path_area,
@@ -54,6 +55,10 @@ OFFSET_OUTPUT_MODES = {
     OFFSET_OUTPUT_OFFSET_ONLY,
     OFFSET_OUTPUT_ORIGINAL_AND_OFFSET,
 }
+DER_REJECTED_REVIEW_NOTE_TEMPLATE = (
+    "DER点与反算跑道末端相差 {distance_m:.2f} m，"
+    "现基于反算的跑道末端进行计算，使用数据时请人工复核。"
+)
 
 
 @dataclass(frozen=True)
@@ -167,6 +172,9 @@ class ObstacleCheckResult:
     is_vertical_penetration: bool | None
     vertical_reason: str
     is_boundary_review: bool
+    der_source: str
+    explicit_der_identifier: str | None
+    explicit_der_distance_m: float | None
 
     @property
     def is_intruding(self) -> bool:
@@ -218,7 +226,17 @@ class ObstacleCheckResult:
     @property
     def review_note(self) -> str:
         """Return extra human-review note for exports."""
-        return "边界外30m，需人工复核" if self.is_boundary_review else ""
+        notes = []
+        if self.is_boundary_review:
+            notes.append("边界外30m，需人工复核")
+        if self.der_warning_note:
+            notes.append(self.der_warning_note)
+        return "\n".join(notes)
+
+    @property
+    def der_warning_note(self) -> str:
+        """Return DER mismatch warning when explicit DER is rejected."""
+        return der_rejected_review_note(self.der_source, self.explicit_der_distance_m)
 
     @property
     def cross_track_distance_m(self) -> float:
@@ -500,6 +518,9 @@ class ManualFtObstacleCheckResult:
     vertical_clearance_ft: float | None
     is_vertical_penetration: bool | None
     vertical_reason: str
+    der_source: str
+    explicit_der_identifier: str | None
+    explicit_der_distance_m: float | None
 
     @property
     def is_intruding(self) -> bool:
@@ -540,6 +561,11 @@ class ManualFtObstacleCheckResult:
     def final_reason(self) -> str:
         """Return the reason supporting the final status."""
         return self.vertical_reason if self.is_inside else self.reason
+
+    @property
+    def der_warning_note(self) -> str:
+        """Return DER mismatch warning when explicit DER is rejected."""
+        return der_rejected_review_note(self.der_source, self.explicit_der_distance_m)
 
     @property
     def cross_track_distance_m(self) -> float:
@@ -1696,6 +1722,26 @@ def _runway_bearing_for_result(area: RunwayPathArea) -> float:
     return area.runway_true_bearing_deg if area.runway_true_bearing_deg is not None else area.bearing_deg
 
 
+def der_rejected_review_note(der_source: str, explicit_der_distance_m: float | None) -> str:
+    if der_source != DER_SOURCE_EXPLICIT_REJECTED or explicit_der_distance_m is None:
+        return ""
+    return DER_REJECTED_REVIEW_NOTE_TEMPLATE.format(
+        distance_m=float(explicit_der_distance_m),
+    )
+
+
+def _area_der_source(area: ProtectionArea) -> str:
+    return str(getattr(area, "der_source", ""))
+
+
+def _area_explicit_der_identifier(area: ProtectionArea) -> str | None:
+    return getattr(area, "explicit_der_identifier", None)
+
+
+def _area_explicit_der_distance_m(area: ProtectionArea) -> float | None:
+    return getattr(area, "explicit_der_distance_m", None)
+
+
 def _check_obstacle_against_area(
     obstacle: ResolvedObstacle,
     check_area: _CheckArea,
@@ -1761,6 +1807,9 @@ def _check_obstacle_against_area(
         is_vertical_penetration=is_vertical_penetration,
         vertical_reason=vertical_reason,
         is_boundary_review=horizontal.is_boundary_review,
+        der_source=_area_der_source(area),
+        explicit_der_identifier=_area_explicit_der_identifier(area),
+        explicit_der_distance_m=_area_explicit_der_distance_m(area),
     )
 
 
@@ -1843,6 +1892,9 @@ def _check_manual_ft_obstacle_against_area(
         vertical_clearance_ft=vertical_clearance_ft,
         is_vertical_penetration=is_vertical_penetration,
         vertical_reason=vertical_reason,
+        der_source=_area_der_source(area),
+        explicit_der_identifier=_area_explicit_der_identifier(area),
+        explicit_der_distance_m=_area_explicit_der_distance_m(area),
     )
 
 

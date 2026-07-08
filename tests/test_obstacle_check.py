@@ -108,6 +108,43 @@ class ObstacleCheckTest(unittest.TestCase):
     def tearDown(self):
         self.temp_dir.cleanup()
 
+    def _add_rejected_explicit_der_for_runway_9(self, distance_m: float = 6.0):
+        displacement_ft = 1000.0
+        displacement_m = displacement_ft * 0.3048
+        calculated_der = destination_point(0.0, 0.0, 90.0, displacement_m)
+        explicit_der = destination_point(calculated_der.lat, calculated_der.lon, 0.0, distance_m)
+
+        conn = sqlite3.connect(self.db_path)
+        conn.execute(
+            "UPDATE runway SET threshold_displacement_distance = ? WHERE identifier = 'RW27'",
+            (displacement_ft,),
+        )
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS waypoint (
+                waypoint_id INTEGER PRIMARY KEY,
+                identifier TEXT NOT NULL,
+                latitude REAL NOT NULL,
+                longitude REAL NOT NULL
+            )
+            """
+        )
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS v_sid_legs (
+                airport_identifier TEXT,
+                route_identifier TEXT,
+                fix_identifier TEXT,
+                fix_id INTEGER
+            )
+            """
+        )
+        conn.execute("INSERT INTO waypoint VALUES (100, 'DER09', ?, ?)", (explicit_der.lat, explicit_der.lon))
+        conn.execute("INSERT INTO v_sid_legs VALUES ('ZABC', 'RW09', 'DER09', 100)")
+        conn.commit()
+        conn.close()
+        return calculated_der, explicit_der
+
     def test_checks_arp_polar_input_against_all_runways_and_calculates_height(self):
         obstacle = ObstacleRecord(
             identifier="001",
@@ -699,6 +736,78 @@ class ObstacleCheckTest(unittest.TestCase):
         self.assertFalse(runway_9.is_boundary_review)
         self.assertEqual(runway_9.review_note, "")
 
+    def test_rejected_explicit_der_warning_is_exported_in_aip_control_notes(self):
+        calculated_der, _ = self._add_rejected_explicit_der_for_runway_9()
+        obstacle_point = destination_point(calculated_der.lat, calculated_der.lon, 90.0, 1_000.0)
+        obstacle = ObstacleRecord(
+            identifier="032",
+            name="DER差异提示",
+            elevation_m=100.0,
+            source_values={"原始编号": "032", "障碍物名称": "DER差异提示"},
+            latitude=obstacle_point.lat,
+            longitude=obstacle_point.lon,
+        )
+
+        result = check_obstacles_for_airport(
+            self.db_path,
+            "ZABC",
+            [obstacle],
+            self.parameters,
+            runway_ids=["09"],
+            source_headers=["原始编号", "障碍物名称"],
+        )
+        runway_9 = result.checks[0]
+
+        self.assertTrue(runway_9.is_intruding)
+        self.assertIn("DER点与反算跑道末端相差 6.00 m", runway_9.der_warning_note)
+        self.assertIn("现基于反算的跑道末端进行计算", runway_9.review_note)
+
+        export_obstacle_check_results_xlsx(result, self.output_path)
+        workbook = load_workbook(self.output_path, data_only=True)
+        try:
+            control_sheet = workbook["障碍物筛选-待检查"]
+            self.assertIn("DER点与反算跑道末端相差 6.00 m", control_sheet.cell(4, 5).value)
+            result_sheet = workbook["校核结果"]
+            headers = [cell.value for cell in result_sheet[1]]
+            self.assertIn(
+                "现基于反算的跑道末端进行计算",
+                result_sheet.cell(2, headers.index("备注") + 1).value,
+            )
+        finally:
+            workbook.close()
+
+    def test_rejected_explicit_der_warning_is_exported_in_manual_ft_summary(self):
+        calculated_der, _ = self._add_rejected_explicit_der_for_runway_9()
+        point = destination_point(calculated_der.lat, calculated_der.lon, 90.0, 1_000.0)
+
+        result = locate_manual_ft_obstacle_nearby_airports(
+            self.db_path,
+            point.lat,
+            point.lon,
+            200.0,
+            self.parameters,
+            original_input="manual point",
+        )
+
+        self.assertTrue(result.has_matches)
+        match = next(match for match in result.matches if match.check.runway_id == "9")
+        self.assertIn("DER点与反算跑道末端相差 6.00 m", match.check.der_warning_note)
+
+        export_manual_ft_obstacle_search_xlsx(result, self.nearby_output_path)
+        workbook = load_workbook(self.nearby_output_path, data_only=True)
+        try:
+            summary_sheet = workbook["定位摘要"]
+            summary_rows = {
+                summary_sheet.cell(row, 1).value: summary_sheet.cell(row, 2).value
+                for row in range(1, summary_sheet.max_row + 1)
+            }
+            self.assertIn("DER提示", summary_rows)
+            self.assertIn("ZABC RWY9", summary_rows["DER提示"])
+            self.assertIn("DER点与反算跑道末端相差 6.00 m", summary_rows["DER提示"])
+            self.assertIn("现基于反算的跑道末端进行计算", summary_rows["DER提示"])
+        finally:
+            workbook.close()
+
     def test_exports_summary_results_and_skipped_runway_sheets(self):
         obstacle = ObstacleRecord(
             identifier="003",
@@ -1039,6 +1148,8 @@ class ObstacleCheckTest(unittest.TestCase):
         point = screening.points[0]
         self.assertEqual(point.source_airport_icao, "ZABC")
         self.assertEqual(point.source_runway_id, "9")
+        self.assertAlmostEqual(point.threshold_latitude, 0.0)
+        self.assertAlmostEqual(point.threshold_longitude, 0.0)
         self.assertAlmostEqual(point.true_bearing_deg, 90.0)
         self.assertIn("MAG 92.000", point.original_input)
         match = screening.point_results[0].search_result.matches[0]

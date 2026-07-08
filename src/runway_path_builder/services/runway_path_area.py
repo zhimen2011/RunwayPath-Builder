@@ -26,11 +26,11 @@ from runway_path_builder.utils.validation import (
 )
 
 
-EXPLICIT_DER_MATCH_TOLERANCE_M = 3.0
+EXPLICIT_DER_MATCH_TOLERANCE_M = 5.0
 DER_SOURCE_OPPOSITE_THRESHOLD = "opposite_threshold"
 DER_SOURCE_DISPLACEMENT_CALCULATED = "displacement_calculated"
-DER_SOURCE_EXPLICIT_WITHIN_TOLERANCE = "explicit_der_within_3m"
-DER_SOURCE_EXPLICIT_REJECTED = "explicit_der_rejected_over_3m"
+DER_SOURCE_EXPLICIT_WITHIN_TOLERANCE = "explicit_der_within_5m"
+DER_SOURCE_EXPLICIT_REJECTED = "explicit_der_rejected_over_5m"
 DER_SOURCE_RUNWAY_THRESHOLD = "runway_threshold"
 
 
