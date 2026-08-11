@@ -102,6 +102,10 @@ class ArpReferenceTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             parse_obstacle_coordinate("02055725.8E", "longitude")
 
+    def test_rejects_signed_dms_with_hemisphere(self):
+        with self.assertRaisesRegex(ValueError, "方向字母"):
+            parse_obstacle_coordinate("-N36-28-36.7", "latitude")
+
     def test_rejects_invalid_coordinate_text(self):
         with self.assertRaises(ValueError):
             parse_arp_reference("N366099", "E1033715")

@@ -216,6 +216,8 @@ def _folder(name: str, placemarks: list[str]) -> str:
 def _format_magnetic_variation(value: float | None) -> str:
     if value is None:
         return "缺失"
+    if abs(value) < 0.005:
+        return "0.00"
     direction = "E" if value >= 0.0 else "W"
     return f"{direction}{abs(value):.2f}"
 

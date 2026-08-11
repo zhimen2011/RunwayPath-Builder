@@ -135,5 +135,25 @@ class EosidKmlParserTest(unittest.TestCase):
             parse_eosid_kml(path)
 
 
+    def test_shared_placemark_label_uses_geometry_to_identify_three_lines(self):
+        path = self.work_dir / "shared-label.kml"
+        path.write_text(
+            """<kml xmlns="http://www.opengis.net/kml/2.2"><Document>
+            <Placemark><name>EOSID protection</name><MultiGeometry>
+            <LineString><coordinates>120,29.999 121,29.999</coordinates></LineString>
+            <LineString><coordinates>120,30.001 121,30.001</coordinates></LineString>
+            <LineString><coordinates>120,30.000 121,30.000</coordinates></LineString>
+            </MultiGeometry></Placemark></Document></kml>""",
+            encoding="utf-8",
+        )
+
+        parsed = parse_eosid_kml(path)
+
+        self.assertTrue(parsed.has_kml_boundary)
+        self.assertAlmostEqual(parsed.points[0].lat, 30.0)
+        self.assertAlmostEqual(parsed.left_boundary[0].lat, 30.001)
+        self.assertAlmostEqual(parsed.right_boundary[0].lat, 29.999)
+
+
 if __name__ == "__main__":
     unittest.main()

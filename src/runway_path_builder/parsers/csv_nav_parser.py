@@ -36,6 +36,9 @@ class CsvNavParseIssue:
     line_number: int
     message: str
     row: tuple[str, ...]
+    error_code: str = "NAV_ROW_INVALID"
+    airport_icao: str = ""
+    runway_id: str = ""
 
 
 class CsvNavParser:
@@ -222,19 +225,19 @@ class CsvNavParser:
             try:
                 _add_airport(row, row_headers, airports)
             except (KeyError, ValueError) as exc:
-                issues.append(CsvNavParseIssue("Airports", line_number, str(exc), tuple(row)))
+                issues.append(_parse_issue("Airports", line_number, row_headers, row, exc))
 
         for line_number, row_headers, row in rows_by_table["Runways"]:
             try:
                 _add_runway(row, row_headers, airports, runways)
             except (KeyError, ValueError) as exc:
-                issues.append(CsvNavParseIssue("Runways", line_number, str(exc), tuple(row)))
+                issues.append(_parse_issue("Runways", line_number, row_headers, row, exc))
 
         for line_number, row_headers, row in rows_by_table["Procedures"]:
             try:
                 _add_explicit_der_candidate(row, row_headers, explicit_ders)
             except (KeyError, ValueError) as exc:
-                issues.append(CsvNavParseIssue("Procedures", line_number, str(exc), tuple(row)))
+                issues.append(_parse_issue("Procedures", line_number, row_headers, row, exc))
 
         for airport_icao, airport_runways in list(runways.items()):
             runways[airport_icao] = _deduplicate_runways(airport_runways)
@@ -363,6 +366,35 @@ def _row_dict(headers: list[str], row: list[str]) -> dict[str, str]:
     return dict(zip(headers, padded_row))
 
 
+def _parse_issue(
+    table: str,
+    line_number: int,
+    headers: list[str],
+    row: list[str],
+    error: Exception,
+) -> CsvNavParseIssue:
+    values = _row_dict(headers, row)
+    airport = str(values.get("Airport") or values.get("Ident") or "").strip().upper()
+    runway = str(values.get("Runway") or (values.get("Ident") if table == "Runways" else "") or "").strip().upper()
+    message = str(error)
+    code = "NAV_ROW_INVALID"
+    if "磁差" in message:
+        code = "MAGVAR_MISSING_OR_INVALID"
+    elif "跑道" in message or table == "Runways":
+        code = "RUNWAY_INVALID"
+    elif "经纬度" in message or "坐标" in message:
+        code = "COORDINATE_INVALID"
+    return CsvNavParseIssue(
+        table,
+        line_number,
+        message,
+        tuple(row),
+        code,
+        airport,
+        runway,
+    )
+
+
 def _der_candidate_identifiers(runway_id: str) -> set[str]:
     normalized = normalize_runway_id(runway_id)
     suffix = normalized[-1] if normalized[-1].isalpha() else ""
@@ -385,6 +417,11 @@ def parse_dms_coordinate(value: str) -> float:
     degrees = int(match.group(2))
     minutes = int(match.group(3))
     seconds = float(match.group(4))
+    if minutes >= 60 or seconds >= 60:
+        raise ValueError(f"经纬度分和秒必须小于 60: {value!r}")
+    maximum = 90 if hemisphere in {"N", "S"} else 180
+    if degrees > maximum or (degrees == maximum and (minutes or seconds)):
+        raise ValueError(f"经纬度超出范围: {value!r}")
     decimal = degrees + minutes / 60.0 + seconds / 3600.0
     if hemisphere in {"S", "W"}:
         decimal *= -1

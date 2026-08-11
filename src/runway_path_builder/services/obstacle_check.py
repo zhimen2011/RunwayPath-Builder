@@ -3,13 +3,14 @@
 from __future__ import annotations
 
 import math
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Mapping, Sequence
 
 from runway_path_builder.parsers.nav_database import create_nav_parser
 from runway_path_builder.parsers.nav_records import AirportRecord
 from runway_path_builder.parsers.arp_reference import ArpReference
+from runway_path_builder.parsers.faa_case import FaaCaseRecord
 from runway_path_builder.parsers.manual_polar_parser import ManualRunwayPolarInput
 from runway_path_builder.parsers.obstacle_records import (
     ObstacleInputIssue,
@@ -78,6 +79,29 @@ class ManualObstaclePoint:
     latitude: float
     longitude: float
     original_input: str = ""
+    faa_case: FaaCaseRecord | None = None
+
+
+@dataclass(frozen=True)
+class NearbySearchDatabase:
+    """One local navigation database available to an automatic nearby search."""
+
+    path: Path
+    display_name: str
+    database_id: str = ""
+
+
+@dataclass(frozen=True)
+class EosidWarning:
+    """A stored EOSID route that could not be built for checking."""
+
+    route_name: str
+    airport_icao: str
+    runway_id: str
+    message: str
+
+    def __str__(self) -> str:
+        return f"{self.route_name}（{self.airport_icao} RWY{self.runway_id}）：{self.message}"
 
 
 @dataclass(frozen=True)
@@ -381,6 +405,8 @@ class NearbyAirportHorizontalMatch:
     airport_icao: str
     check: HorizontalObstacleCheckResult
     area: ProtectionArea
+    source_database_name: str = ""
+    source_database_id: str = ""
 
 
 @dataclass(frozen=True)
@@ -391,6 +417,11 @@ class NearbyAirportHorizontalSearchResult:
     candidate_radius_m: float
     candidate_airport_icaos: list[str]
     matches: list[NearbyAirportHorizontalMatch]
+    searched_database_names: list[str] = field(default_factory=list)
+    searched_database_ids: list[str] = field(default_factory=list)
+    fallback_used: bool = False
+    database_warnings: list[str] = field(default_factory=list)
+    eosid_warnings: list[EosidWarning] = field(default_factory=list)
 
     @property
     def has_matches(self) -> bool:
@@ -490,6 +521,7 @@ class ManualFtObstacle:
     elevation_ft: float
     elevation_m: float
     original_input: str = ""
+    faa_case: FaaCaseRecord | None = None
 
 
 @dataclass(frozen=True)
@@ -587,6 +619,8 @@ class NearbyAirportManualFtMatch:
     airport_icao: str
     check: ManualFtObstacleCheckResult
     area: ProtectionArea
+    source_database_name: str = ""
+    source_database_id: str = ""
 
 
 @dataclass(frozen=True)
@@ -598,6 +632,11 @@ class NearbyAirportManualFtSearchResult:
     candidate_airport_icaos: list[str]
     matches: list[NearbyAirportManualFtMatch]
     manual_reviews: list[NearbyAirportManualFtMatch]
+    searched_database_names: list[str] = field(default_factory=list)
+    searched_database_ids: list[str] = field(default_factory=list)
+    fallback_used: bool = False
+    database_warnings: list[str] = field(default_factory=list)
+    eosid_warnings: list[EosidWarning] = field(default_factory=list)
 
     @property
     def has_matches(self) -> bool:
@@ -767,6 +806,8 @@ def check_obstacles_for_airport(
     magnetic_variation_override: float | None = None,
     runway_magnetic_bearings: Mapping[str, float] | None = None,
     boundary_inclusion_margin_m: float = 0.0,
+    progress_callback=None,
+    cancel_check=None,
 ) -> AirportObstacleCheckResult:
     """Check obstacles against every runway with a usable DER at an airport."""
     normalized_icao = normalize_airport_icao(airport_icao)
@@ -790,6 +831,8 @@ def check_obstacles_for_airport(
             magnetic_variation_override=magnetic_variation_override,
             runway_magnetic_bearings=runway_magnetic_bearings,
             boundary_inclusion_margin_m=boundary_inclusion_margin_m,
+            progress_callback=progress_callback,
+            cancel_check=cancel_check,
         )
 
 
@@ -800,7 +843,9 @@ def locate_manual_point_nearby_airports(
     parameters: PathAreaParameters | None = None,
     *,
     original_input: str = "",
+    faa_case: FaaCaseRecord | None = None,
     eosid_routes: Sequence[StoredEosidRoute] = (),
+    cancel_check=None,
 ) -> NearbyAirportHorizontalSearchResult:
     """Screen a direct-coordinate point against nearby departure areas.
 
@@ -812,10 +857,11 @@ def locate_manual_point_nearby_airports(
     lat = float(latitude)
     lon = float(longitude)
     validate_lat_lon(lat, lon)
-    point = ManualObstaclePoint(lat, lon, original_input)
+    point = ManualObstaclePoint(lat, lon, original_input, faa_case)
     candidate_radius_m = NEARBY_RUNWAY_SEARCH_RADIUS_M
 
     with create_nav_parser(nav_db_path) as parser:
+        _raise_if_cancelled(cancel_check)
         candidate_icaos = parser.find_airport_icaos_near_runway_ends(
             point.latitude,
             point.longitude,
@@ -823,8 +869,10 @@ def locate_manual_point_nearby_airports(
         )
         matches: list[NearbyAirportHorizontalMatch] = []
         for airport_icao in candidate_icaos:
+            _raise_if_cancelled(cancel_check)
             airport = parser.get_airport(airport_icao)
             for check_area in _check_areas_for_airport(parser, airport, params):
+                _raise_if_cancelled(cancel_check)
                 if not _area_start_is_within_radius(check_area.area, point, candidate_radius_m):
                     continue
                 check = _check_point_against_area(point, check_area)
@@ -836,11 +884,13 @@ def locate_manual_point_nearby_airports(
                             area=check_area.area,
                         )
                     )
+        eosid_warnings: list[EosidWarning] = []
         eosid_matches = _horizontal_matches_for_eosid_routes(
             parser,
             point,
             params,
             eosid_routes,
+            eosid_warnings,
         )
         matches.extend(eosid_matches)
         candidate_icaos = _unique_in_order(
@@ -852,6 +902,7 @@ def locate_manual_point_nearby_airports(
         candidate_radius_m=candidate_radius_m,
         candidate_airport_icaos=candidate_icaos,
         matches=matches,
+        eosid_warnings=eosid_warnings,
     )
 
 
@@ -863,7 +914,9 @@ def locate_manual_ft_obstacle_nearby_airports(
     parameters: PathAreaParameters | None = None,
     *,
     original_input: str = "",
+    faa_case: FaaCaseRecord | None = None,
     eosid_routes: Sequence[StoredEosidRoute] = (),
+    cancel_check=None,
 ) -> NearbyAirportManualFtSearchResult:
     """Run the final manual-coordinate check using feet for vertical quantities."""
     params = (parameters or PathAreaParameters()).validate()
@@ -877,10 +930,12 @@ def locate_manual_ft_obstacle_nearby_airports(
         elevation_ft=obstacle_elevation_ft,
         elevation_m=float(feet_to_meters(obstacle_elevation_ft)),
         original_input=original_input,
+        faa_case=faa_case,
     )
     candidate_radius_m = NEARBY_RUNWAY_SEARCH_RADIUS_M
 
     with create_nav_parser(nav_db_path) as parser:
+        _raise_if_cancelled(cancel_check)
         candidate_icaos = parser.find_airport_icaos_near_runway_ends(
             obstacle.latitude,
             obstacle.longitude,
@@ -889,8 +944,10 @@ def locate_manual_ft_obstacle_nearby_airports(
         matches: list[NearbyAirportManualFtMatch] = []
         manual_reviews: list[NearbyAirportManualFtMatch] = []
         for airport_icao in candidate_icaos:
+            _raise_if_cancelled(cancel_check)
             airport = parser.get_airport(airport_icao)
             for check_area in _check_areas_for_airport(parser, airport, params):
+                _raise_if_cancelled(cancel_check)
                 if not _area_start_is_within_radius(check_area.area, obstacle, candidate_radius_m):
                     continue
                 check = _check_manual_ft_obstacle_against_area(obstacle, check_area)
@@ -910,11 +967,13 @@ def locate_manual_ft_obstacle_nearby_airports(
                             area=check_area.area,
                         )
                     )
+        eosid_warnings: list[EosidWarning] = []
         eosid_matches, eosid_reviews = _manual_ft_matches_for_eosid_routes(
             parser,
             obstacle,
             params,
             eosid_routes,
+            eosid_warnings,
         )
         matches.extend(eosid_matches)
         manual_reviews.extend(eosid_reviews)
@@ -932,6 +991,208 @@ def locate_manual_ft_obstacle_nearby_airports(
         candidate_airport_icaos=candidate_icaos,
         matches=matches,
         manual_reviews=manual_reviews,
+        eosid_warnings=eosid_warnings,
+    )
+
+
+def locate_manual_point_nearby_databases(
+    databases: Sequence[NearbySearchDatabase],
+    latitude: float,
+    longitude: float,
+    parameters: PathAreaParameters | None = None,
+    *,
+    original_input: str = "",
+    faa_case: FaaCaseRecord | None = None,
+    eosid_routes: Sequence[StoredEosidRoute] = (),
+    force_all_databases: bool = False,
+    cancel_check=None,
+) -> NearbyAirportHorizontalSearchResult:
+    """Screen a coordinate in the primary database and, if needed, fall back locally.
+
+    The first database is always the active database.  Other imported databases
+    are only searched after the primary database has no horizontal hit, unless a
+    previous horizontal search explicitly requests the same database set again.
+    """
+    sources = _normalize_nearby_search_databases(databases)
+    successful: list[tuple[NearbySearchDatabase, NearbyAirportHorizontalSearchResult]] = []
+    warnings: list[str] = []
+    primary = sources[0]
+    _raise_if_cancelled(cancel_check)
+    primary_result = locate_manual_point_nearby_airports(
+        primary.path,
+        latitude,
+        longitude,
+        parameters,
+        original_input=original_input,
+        faa_case=faa_case,
+        eosid_routes=eosid_routes,
+        cancel_check=cancel_check,
+    )
+    successful.append((primary, primary_result))
+
+    if force_all_databases or not primary_result.matches:
+        for source in sources[1:]:
+            _raise_if_cancelled(cancel_check)
+            try:
+                successful.append(
+                    (
+                        source,
+                        locate_manual_point_nearby_airports(
+                            source.path,
+                            latitude,
+                            longitude,
+                            parameters,
+                            original_input=original_input,
+                            faa_case=faa_case,
+                            eosid_routes=eosid_routes,
+                            cancel_check=cancel_check,
+                        ),
+                    )
+                )
+            except InterruptedError:
+                raise
+            except Exception as exc:
+                warnings.append(f"备用导航库 {source.display_name} 无法检索：{exc}")
+
+    first_result = successful[0][1]
+    matches: list[NearbyAirportHorizontalMatch] = []
+    seen_matches: set[tuple[str, str, str]] = set()
+    for source, result in successful:
+        for match in result.matches:
+            key = _nearby_match_key(match.airport_icao, match.check.runway_id, match.check.scenario_id)
+            if key in seen_matches:
+                continue
+            seen_matches.add(key)
+            matches.append(
+                replace(
+                    match,
+                    source_database_name=source.display_name,
+                    source_database_id=source.database_id,
+                )
+            )
+    return NearbyAirportHorizontalSearchResult(
+        point=first_result.point,
+        candidate_radius_m=first_result.candidate_radius_m,
+        candidate_airport_icaos=_unique_in_order(
+            airport_icao
+            for _, result in successful
+            for airport_icao in result.candidate_airport_icaos
+        ),
+        matches=matches,
+        searched_database_names=[source.display_name for source, _ in successful],
+        searched_database_ids=[source.database_id for source, _ in successful],
+        fallback_used=len(successful) > 1,
+        database_warnings=warnings,
+        eosid_warnings=_unique_warnings(
+            warning
+            for _, result in successful
+            for warning in result.eosid_warnings
+        ),
+    )
+
+
+def locate_manual_ft_obstacle_nearby_databases(
+    databases: Sequence[NearbySearchDatabase],
+    latitude: float,
+    longitude: float,
+    elevation_ft: float,
+    parameters: PathAreaParameters | None = None,
+    *,
+    original_input: str = "",
+    faa_case: FaaCaseRecord | None = None,
+    eosid_routes: Sequence[StoredEosidRoute] = (),
+    force_all_databases: bool = False,
+    cancel_check=None,
+) -> NearbyAirportManualFtSearchResult:
+    """Run feet-based nearby checks across the database set selected at screening."""
+    sources = _normalize_nearby_search_databases(databases)
+    successful: list[tuple[NearbySearchDatabase, NearbyAirportManualFtSearchResult]] = []
+    warnings: list[str] = []
+    primary = sources[0]
+    _raise_if_cancelled(cancel_check)
+    primary_result = locate_manual_ft_obstacle_nearby_airports(
+        primary.path,
+        latitude,
+        longitude,
+        elevation_ft,
+        parameters,
+        original_input=original_input,
+        faa_case=faa_case,
+        eosid_routes=eosid_routes,
+        cancel_check=cancel_check,
+    )
+    successful.append((primary, primary_result))
+
+    if force_all_databases or (not primary_result.matches and not primary_result.manual_reviews):
+        for source in sources[1:]:
+            _raise_if_cancelled(cancel_check)
+            try:
+                successful.append(
+                    (
+                        source,
+                        locate_manual_ft_obstacle_nearby_airports(
+                            source.path,
+                            latitude,
+                            longitude,
+                            elevation_ft,
+                            parameters,
+                            original_input=original_input,
+                            faa_case=faa_case,
+                            eosid_routes=eosid_routes,
+                            cancel_check=cancel_check,
+                        ),
+                    )
+                )
+            except InterruptedError:
+                raise
+            except Exception as exc:
+                warnings.append(f"备用导航库 {source.display_name} 无法检索：{exc}")
+
+    first_result = successful[0][1]
+    matches: list[NearbyAirportManualFtMatch] = []
+    reviews: list[NearbyAirportManualFtMatch] = []
+    seen_matches: set[tuple[str, str, str]] = set()
+    seen_reviews: set[tuple[str, str, str]] = set()
+    decorated_matches: list[NearbyAirportManualFtMatch] = []
+    decorated_reviews: list[NearbyAirportManualFtMatch] = []
+    for source, result in successful:
+        for match in result.matches:
+            decorated_matches.append(
+                replace(match, source_database_name=source.display_name, source_database_id=source.database_id)
+            )
+        for review in result.manual_reviews:
+            decorated_reviews.append(
+                replace(review, source_database_name=source.display_name, source_database_id=source.database_id)
+            )
+    for match in decorated_matches:
+        key = _nearby_match_key(match.airport_icao, match.check.runway_id, match.check.scenario_id)
+        if key not in seen_matches:
+            seen_matches.add(key)
+            matches.append(match)
+    for review in decorated_reviews:
+        key = _nearby_match_key(review.airport_icao, review.check.runway_id, review.check.scenario_id)
+        if key not in seen_matches and key not in seen_reviews:
+            seen_reviews.add(key)
+            reviews.append(review)
+    return NearbyAirportManualFtSearchResult(
+        obstacle=first_result.obstacle,
+        candidate_radius_m=first_result.candidate_radius_m,
+        candidate_airport_icaos=_unique_in_order(
+            airport_icao
+            for _, result in successful
+            for airport_icao in result.candidate_airport_icaos
+        ),
+        matches=matches,
+        manual_reviews=reviews,
+        searched_database_names=[source.display_name for source, _ in successful],
+        searched_database_ids=[source.database_id for source, _ in successful],
+        fallback_used=len(successful) > 1,
+        database_warnings=warnings,
+        eosid_warnings=_unique_warnings(
+            warning
+            for _, result in successful
+            for warning in result.eosid_warnings
+        ),
     )
 
 
@@ -944,6 +1205,7 @@ def locate_manual_point_for_airport(
     *,
     original_input: str = "",
     eosid_routes: Sequence[StoredEosidRoute] = (),
+    cancel_check=None,
 ) -> NearbyAirportHorizontalSearchResult:
     """Screen a direct-coordinate point against one selected airport."""
     params = (parameters or PathAreaParameters()).validate()
@@ -954,9 +1216,11 @@ def locate_manual_point_for_airport(
     normalized_icao = normalize_airport_icao(airport_icao)
 
     with create_nav_parser(nav_db_path) as parser:
+        _raise_if_cancelled(cancel_check)
         airport = parser.get_airport(normalized_icao)
         matches: list[NearbyAirportHorizontalMatch] = []
         for check_area in _check_areas_for_airport(parser, airport, params):
+            _raise_if_cancelled(cancel_check)
             check = _check_point_against_area(point, check_area)
             if check.is_inside:
                 matches.append(
@@ -992,6 +1256,7 @@ def locate_manual_ft_obstacle_for_airport(
     *,
     original_input: str = "",
     eosid_routes: Sequence[StoredEosidRoute] = (),
+    cancel_check=None,
 ) -> NearbyAirportManualFtSearchResult:
     """Run the final feet-based check against one selected airport."""
     params = (parameters or PathAreaParameters()).validate()
@@ -1009,10 +1274,12 @@ def locate_manual_ft_obstacle_for_airport(
     normalized_icao = normalize_airport_icao(airport_icao)
 
     with create_nav_parser(nav_db_path) as parser:
+        _raise_if_cancelled(cancel_check)
         airport = parser.get_airport(normalized_icao)
         matches: list[NearbyAirportManualFtMatch] = []
         manual_reviews: list[NearbyAirportManualFtMatch] = []
         for check_area in _check_areas_for_airport(parser, airport, params):
+            _raise_if_cancelled(cancel_check)
             check = _check_manual_ft_obstacle_against_area(obstacle, check_area)
             if check.is_inside and not check.needs_manual_review:
                 matches.append(
@@ -1105,6 +1372,7 @@ def locate_manual_reference_polar_points_for_airport(
     parameters: PathAreaParameters | None = None,
     *,
     eosid_routes: Sequence[StoredEosidRoute] = (),
+    cancel_check=None,
 ) -> ManualReferencePolarHorizontalBatchResult:
     """Screen reference-point polar points against one selected airport."""
     params = (parameters or PathAreaParameters()).validate()
@@ -1115,21 +1383,24 @@ def locate_manual_reference_polar_points_for_airport(
         entries,
         magnetic_variation_deg,
     )
-    point_results = [
-        ManualReferencePolarHorizontalPointResult(
-            source_point=point,
-            search_result=locate_manual_point_for_airport(
-                nav_db_path,
-                point.source_airport_icao,
-                point.latitude,
-                point.longitude,
-                params,
-                original_input=point.original_input,
-                eosid_routes=eosid_routes,
-            ),
+    point_results: list[ManualReferencePolarHorizontalPointResult] = []
+    for point in points:
+        _raise_if_cancelled(cancel_check)
+        point_results.append(
+            ManualReferencePolarHorizontalPointResult(
+                source_point=point,
+                search_result=locate_manual_point_for_airport(
+                    nav_db_path,
+                    point.source_airport_icao,
+                    point.latitude,
+                    point.longitude,
+                    params,
+                    original_input=point.original_input,
+                    eosid_routes=eosid_routes,
+                    cancel_check=cancel_check,
+                ),
+            )
         )
-        for point in points
-    ]
     return ManualReferencePolarHorizontalBatchResult(
         source_airport_icao=points[0].source_airport_icao,
         reference_latitude=points[0].reference_latitude,
@@ -1146,28 +1417,32 @@ def locate_manual_reference_polar_ft_points_for_airport(
     parameters: PathAreaParameters | None = None,
     *,
     eosid_routes: Sequence[StoredEosidRoute] = (),
+    cancel_check=None,
 ) -> ManualReferencePolarFtBatchResult:
     """Run final feet-based checks for reference-point polar points."""
     params = (parameters or PathAreaParameters()).validate()
     if not points:
         raise ValueError("请先完成基准点磁方位距离初筛")
     obstacle_elevation_ft = _finite_number(elevation_ft, "障碍物海拔高度（ft）")
-    point_results = [
-        ManualReferencePolarFtPointResult(
-            source_point=point,
-            search_result=locate_manual_ft_obstacle_for_airport(
-                nav_db_path,
-                point.source_airport_icao,
-                point.latitude,
-                point.longitude,
-                obstacle_elevation_ft,
-                params,
-                original_input=point.original_input,
-                eosid_routes=eosid_routes,
-            ),
+    point_results: list[ManualReferencePolarFtPointResult] = []
+    for point in points:
+        _raise_if_cancelled(cancel_check)
+        point_results.append(
+            ManualReferencePolarFtPointResult(
+                source_point=point,
+                search_result=locate_manual_ft_obstacle_for_airport(
+                    nav_db_path,
+                    point.source_airport_icao,
+                    point.latitude,
+                    point.longitude,
+                    obstacle_elevation_ft,
+                    params,
+                    original_input=point.original_input,
+                    eosid_routes=eosid_routes,
+                    cancel_check=cancel_check,
+                ),
+            )
         )
-        for point in points
-    ]
     return ManualReferencePolarFtBatchResult(
         source_airport_icao=points[0].source_airport_icao,
         reference_latitude=points[0].reference_latitude,
@@ -1233,24 +1508,28 @@ def locate_manual_runway_polar_points_nearby_airports(
     parameters: PathAreaParameters | None = None,
     *,
     eosid_routes: Sequence[StoredEosidRoute] = (),
+    cancel_check=None,
 ) -> ManualRunwayPolarHorizontalBatchResult:
     """Screen runway-threshold polar points using the existing nearby-runway search."""
     params = (parameters or PathAreaParameters()).validate()
     points = resolve_manual_runway_polar_points(nav_db_path, airport_icao, runway_id, entries)
-    point_results = [
-        ManualRunwayPolarHorizontalPointResult(
-            source_point=point,
-            search_result=locate_manual_point_nearby_airports(
-                nav_db_path,
-                point.latitude,
-                point.longitude,
-                params,
-                original_input=point.original_input,
-                eosid_routes=eosid_routes,
-            ),
+    point_results: list[ManualRunwayPolarHorizontalPointResult] = []
+    for point in points:
+        _raise_if_cancelled(cancel_check)
+        point_results.append(
+            ManualRunwayPolarHorizontalPointResult(
+                source_point=point,
+                search_result=locate_manual_point_nearby_airports(
+                    nav_db_path,
+                    point.latitude,
+                    point.longitude,
+                    params,
+                    original_input=point.original_input,
+                    eosid_routes=eosid_routes,
+                    cancel_check=cancel_check,
+                ),
+            )
         )
-        for point in points
-    ]
     return ManualRunwayPolarHorizontalBatchResult(
         source_airport_icao=points[0].source_airport_icao,
         source_runway_id=points[0].source_runway_id,
@@ -1265,30 +1544,110 @@ def locate_manual_runway_polar_ft_points_nearby_airports(
     parameters: PathAreaParameters | None = None,
     *,
     eosid_routes: Sequence[StoredEosidRoute] = (),
+    cancel_check=None,
 ) -> ManualRunwayPolarFtBatchResult:
     """Run the final feet-based checks for resolved runway-threshold polar points."""
     params = (parameters or PathAreaParameters()).validate()
     if not points:
         raise ValueError("请先完成跑道入口磁方位距离初筛")
     obstacle_elevation_ft = _finite_number(elevation_ft, "障碍物海拔高度（ft）")
-    point_results = [
-        ManualRunwayPolarFtPointResult(
-            source_point=point,
-            search_result=locate_manual_ft_obstacle_nearby_airports(
-                nav_db_path,
-                point.latitude,
-                point.longitude,
-                obstacle_elevation_ft,
-                params,
-                original_input=point.original_input,
-                eosid_routes=eosid_routes,
-            ),
+    point_results: list[ManualRunwayPolarFtPointResult] = []
+    for point in points:
+        _raise_if_cancelled(cancel_check)
+        point_results.append(
+            ManualRunwayPolarFtPointResult(
+                source_point=point,
+                search_result=locate_manual_ft_obstacle_nearby_airports(
+                    nav_db_path,
+                    point.latitude,
+                    point.longitude,
+                    obstacle_elevation_ft,
+                    params,
+                    original_input=point.original_input,
+                    eosid_routes=eosid_routes,
+                    cancel_check=cancel_check,
+                ),
+            )
         )
-        for point in points
-    ]
     return ManualRunwayPolarFtBatchResult(
         source_airport_icao=points[0].source_airport_icao,
         source_runway_id=points[0].source_runway_id,
+        elevation_ft=obstacle_elevation_ft,
+        point_results=point_results,
+    )
+
+
+def locate_manual_runway_polar_points_nearby_databases(
+    databases: Sequence[NearbySearchDatabase],
+    airport_icao: str,
+    runway_id: str,
+    entries: Sequence[ManualRunwayPolarInput],
+    parameters: PathAreaParameters | None = None,
+    *,
+    eosid_routes: Sequence[StoredEosidRoute] = (),
+    cancel_check=None,
+) -> ManualRunwayPolarHorizontalBatchResult:
+    """Resolve the selected primary runway, then screen each point across local DBs."""
+    sources = _normalize_nearby_search_databases(databases)
+    params = (parameters or PathAreaParameters()).validate()
+    points = resolve_manual_runway_polar_points(sources[0].path, airport_icao, runway_id, entries)
+    return ManualRunwayPolarHorizontalBatchResult(
+        source_airport_icao=points[0].source_airport_icao,
+        source_runway_id=points[0].source_runway_id,
+        point_results=[
+            ManualRunwayPolarHorizontalPointResult(
+                source_point=point,
+                search_result=locate_manual_point_nearby_databases(
+                    sources,
+                    point.latitude,
+                    point.longitude,
+                    params,
+                    original_input=point.original_input,
+                    eosid_routes=eosid_routes,
+                    cancel_check=cancel_check,
+                ),
+            )
+            for point in points
+        ],
+    )
+
+
+def locate_manual_runway_polar_ft_points_nearby_databases(
+    databases: Sequence[NearbySearchDatabase],
+    screening: ManualRunwayPolarHorizontalBatchResult,
+    elevation_ft: float,
+    parameters: PathAreaParameters | None = None,
+    *,
+    eosid_routes: Sequence[StoredEosidRoute] = (),
+    cancel_check=None,
+) -> ManualRunwayPolarFtBatchResult:
+    """Reuse each point's horizontal database set for final height assessment."""
+    sources = _normalize_nearby_search_databases(databases)
+    params = (parameters or PathAreaParameters()).validate()
+    obstacle_elevation_ft = _finite_number(elevation_ft, "障碍物海拔高度（ft）")
+    point_results: list[ManualRunwayPolarFtPointResult] = []
+    for horizontal_point in screening.point_results:
+        _raise_if_cancelled(cancel_check)
+        point_sources = _sources_for_screening_result(sources, horizontal_point.search_result)
+        point_results.append(
+            ManualRunwayPolarFtPointResult(
+                source_point=horizontal_point.source_point,
+                search_result=locate_manual_ft_obstacle_nearby_databases(
+                    point_sources,
+                    horizontal_point.source_point.latitude,
+                    horizontal_point.source_point.longitude,
+                    obstacle_elevation_ft,
+                    params,
+                    original_input=horizontal_point.source_point.original_input,
+                    eosid_routes=eosid_routes,
+                    force_all_databases=True,
+                    cancel_check=cancel_check,
+                ),
+            )
+        )
+    return ManualRunwayPolarFtBatchResult(
+        source_airport_icao=screening.source_airport_icao,
+        source_runway_id=screening.source_runway_id,
         elevation_ft=obstacle_elevation_ft,
         point_results=point_results,
     )
@@ -1377,9 +1736,10 @@ def _horizontal_matches_for_eosid_routes(
     point: ManualObstaclePoint,
     parameters: PathAreaParameters,
     eosid_routes: Sequence[StoredEosidRoute],
+    warnings: list[EosidWarning] | None = None,
 ) -> list[NearbyAirportHorizontalMatch]:
     matches: list[NearbyAirportHorizontalMatch] = []
-    for check_area in _eosid_check_areas(parser, eosid_routes, parameters):
+    for check_area in _eosid_check_areas(parser, eosid_routes, parameters, warnings):
         check = _check_point_against_area(point, check_area)
         if check.is_inside:
             matches.append(
@@ -1405,10 +1765,11 @@ def _manual_ft_matches_for_eosid_routes(
     obstacle: ManualFtObstacle,
     parameters: PathAreaParameters,
     eosid_routes: Sequence[StoredEosidRoute],
+    warnings: list[EosidWarning] | None = None,
 ) -> tuple[list[NearbyAirportManualFtMatch], list[NearbyAirportManualFtMatch]]:
     matches: list[NearbyAirportManualFtMatch] = []
     manual_reviews: list[NearbyAirportManualFtMatch] = []
-    for check_area in _eosid_check_areas(parser, eosid_routes, parameters):
+    for check_area in _eosid_check_areas(parser, eosid_routes, parameters, warnings):
         check = _check_manual_ft_obstacle_against_area(obstacle, check_area)
         if check.is_inside and not check.needs_manual_review:
             matches.append(
@@ -1462,6 +1823,7 @@ def _eosid_check_areas(
     parser,
     eosid_routes: Sequence[StoredEosidRoute],
     parameters: PathAreaParameters,
+    warnings: list[EosidWarning] | None = None,
 ) -> list[_CheckArea]:
     check_areas: list[_CheckArea] = []
     for route in eosid_routes:
@@ -1474,7 +1836,16 @@ def _eosid_check_areas(
                 der_elevation_ft=context.der_runway.elevation_ft,
                 runway_true_bearing_deg=context.departure_runway.bearing,
             )
-        except (LookupError, ValueError):
+        except (LookupError, ValueError) as exc:
+            if warnings is not None:
+                warnings.append(
+                    EosidWarning(
+                        route_name=route.route_name,
+                        airport_icao=route.airport_icao,
+                        runway_id=route.runway_id,
+                        message=str(exc),
+                    )
+                )
             continue
         check_areas.append(
             _CheckArea(
@@ -1504,7 +1875,11 @@ def _check_obstacles_with_parser(
     magnetic_variation_override: float | None = None,
     runway_magnetic_bearings: Mapping[str, float] | None = None,
     boundary_inclusion_margin_m: float = 0.0,
+    progress_callback=None,
+    cancel_check=None,
 ) -> AirportObstacleCheckResult:
+    _raise_if_cancelled(cancel_check)
+    _report_progress(progress_callback, 25, "读取机场和跑道")
     issues = list(input_issues)
     skipped_runways: list[RunwayCheckIssue] = []
     boundary_margin = _non_negative_finite(boundary_inclusion_margin_m, "边界外纳入范围")
@@ -1529,7 +1904,9 @@ def _check_obstacles_with_parser(
     )
 
     resolved_obstacles: list[ResolvedObstacle] = []
-    for obstacle in obstacles:
+    obstacle_count = max(1, len(obstacles))
+    for obstacle_index, obstacle in enumerate(obstacles):
+        _raise_if_cancelled(cancel_check)
         try:
             resolved_obstacles.append(
                 resolve_obstacle_location(
@@ -1549,17 +1926,32 @@ def _check_obstacles_with_parser(
                     name=obstacle.name,
                 )
             )
-
-    checks = [
-        _check_obstacle_against_area(
-            resolved_obstacle,
-            check_area,
-            parameters,
-            boundary_inclusion_margin_m=boundary_margin,
+        _report_progress(
+            progress_callback,
+            30 + int(25 * (obstacle_index + 1) / obstacle_count),
+            "解析障碍物坐标",
         )
-        for resolved_obstacle in resolved_obstacles
-        for check_area in check_areas
-    ]
+
+    checks: list[ObstacleCheckResult] = []
+    total_checks = max(1, len(resolved_obstacles) * len(check_areas))
+    completed_checks = 0
+    for resolved_obstacle in resolved_obstacles:
+        for check_area in check_areas:
+            _raise_if_cancelled(cancel_check)
+            checks.append(
+                _check_obstacle_against_area(
+                    resolved_obstacle,
+                    check_area,
+                    parameters,
+                    boundary_inclusion_margin_m=boundary_margin,
+                )
+            )
+            completed_checks += 1
+            _report_progress(
+                progress_callback,
+                55 + int(30 * completed_checks / total_checks),
+                "校核障碍物",
+            )
     return AirportObstacleCheckResult(
         airport_icao=airport.icao,
         source_headers=list(source_headers),
@@ -1656,8 +2048,7 @@ def resolve_obstacle_location(
     magnetic_variation_deg: float | None = None,
 ) -> ResolvedObstacle:
     """Resolve direct or reference-point polar obstacle input to a WGS84 point."""
-    if not math.isfinite(float(obstacle.elevation_m)):
-        raise ValueError("障碍物海拔高度不是有效数字")
+    _finite_number(obstacle.elevation_m, "障碍物海拔高度")
 
     uses_direct = obstacle.uses_direct_coordinates
     uses_polar = obstacle.uses_arp_polar_coordinates
@@ -1703,8 +2094,7 @@ def resolve_obstacle_location(
 
 def resolve_manual_obstacle_location(obstacle: ObstacleRecord) -> ResolvedObstacle:
     """Resolve and validate one direct-coordinate manual obstacle."""
-    if not math.isfinite(float(obstacle.elevation_m)):
-        raise ValueError("障碍物海拔高度不是有效数字")
+    _finite_number(obstacle.elevation_m, "障碍物海拔高度")
     if obstacle.uses_arp_polar_coordinates:
         raise ValueError("附近机场自动定位只支持手工经纬度障碍物")
     if obstacle.latitude is None or obstacle.longitude is None:
@@ -2002,7 +2392,10 @@ def _assess_horizontal_position(
 
 
 def _finite_number(value: float, label: str) -> float:
-    number = float(value)
+    try:
+        number = float(value)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"{label}不是有效数字") from exc
     if not math.isfinite(number):
         raise ValueError(f"{label}不是有效数字")
     return number
@@ -2188,3 +2581,72 @@ def _unique_in_order(values) -> list[str]:
             unique.append(value)
             seen.add(value)
     return unique
+
+
+def _unique_warnings(values) -> list[EosidWarning]:
+    seen: set[tuple[str, str, str, str]] = set()
+    result: list[EosidWarning] = []
+    for warning in values:
+        key = (warning.route_name, warning.airport_icao, warning.runway_id, warning.message)
+        if key not in seen:
+            seen.add(key)
+            result.append(warning)
+    return result
+
+
+def _raise_if_cancelled(cancel_check) -> None:
+    if cancel_check is not None and cancel_check():
+        raise InterruptedError("操作已取消")
+
+
+def _report_progress(callback, value: int, text: str) -> None:
+    if callback is not None:
+        callback(max(0, min(100, int(value))), text)
+
+
+def _normalize_nearby_search_databases(
+    databases: Sequence[NearbySearchDatabase],
+) -> list[NearbySearchDatabase]:
+    """Validate sources and preserve their caller-supplied priority order."""
+    sources: list[NearbySearchDatabase] = []
+    seen_paths: set[Path] = set()
+    for database in databases:
+        path = Path(database.path)
+        if path in seen_paths:
+            continue
+        if not path.exists():
+            continue
+        seen_paths.add(path)
+        sources.append(
+            NearbySearchDatabase(
+                path=path,
+                display_name=database.display_name or path.name,
+                database_id=database.database_id,
+            )
+        )
+    if not sources:
+        raise ValueError("请先导入至少一个可用导航数据库")
+    return sources
+
+
+def _nearby_match_key(airport_icao: str, runway_id: str, scenario_id: str) -> tuple[str, str, str]:
+    return (
+        normalize_airport_icao(airport_icao),
+        normalize_runway_id(runway_id),
+        str(scenario_id),
+    )
+
+
+def _sources_for_screening_result(
+    databases: Sequence[NearbySearchDatabase],
+    result: NearbyAirportHorizontalSearchResult,
+) -> list[NearbySearchDatabase]:
+    """Return the exact successful source set used by an earlier horizontal pass."""
+    wanted_ids = set(result.searched_database_ids)
+    wanted_names = set(result.searched_database_names)
+    sources = [
+        source
+        for source in databases
+        if source.database_id in wanted_ids or source.display_name in wanted_names
+    ]
+    return sources or list(databases[:1])

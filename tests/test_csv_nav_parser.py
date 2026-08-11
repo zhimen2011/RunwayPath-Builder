@@ -89,7 +89,7 @@ class CsvNavParserTest(unittest.TestCase):
             runways = parser.get_runways("ZGSZ")
             runway_5 = parser.get_runway("ZGSZ", "05")
 
-        self.assertEqual([runway.runway_id for runway in runways], ["5", "15", "33"])
+        self.assertEqual([runway.runway_id for runway in runways], ["05", "15", "33"])
         self.assertAlmostEqual(runway_5.bearing, 47.01)
         self.assertAlmostEqual(runway_5.elevation_ft, 12.0)
 
@@ -168,8 +168,15 @@ ZABC,N00-00-00.00,E000-00-00.00,E00.0,100
             runways = parser.get_runways("ZABC")
             issues = parser.parse_issues()
 
-        self.assertEqual([runway.runway_id for runway in runways], ["9"])
+            self.assertEqual([runway.runway_id for runway in runways], ["09"])
         self.assertEqual(issues, [])
+
+    def test_rejects_dms_minutes_seconds_and_axis_range(self):
+        from runway_path_builder.parsers.csv_nav_parser import parse_dms_coordinate
+
+        for value in ("N22-60-00", "N22-39-60.0", "N91-00-00", "E180-00-00.1"):
+            with self.subTest(value=value), self.assertRaises(ValueError):
+                parse_dms_coordinate(value)
 
 
 if __name__ == "__main__":

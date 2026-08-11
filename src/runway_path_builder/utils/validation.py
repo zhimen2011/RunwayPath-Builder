@@ -15,7 +15,7 @@ def normalize_airport_icao(icao: str) -> str:
 
 
 def normalize_runway_id(runway_id: str) -> str:
-    """Normalize runway IDs such as RW15, 15, 015, 16l into 15 or 16L."""
+    """Normalize runway IDs such as RW1, 01 and 16l into 01 or 16L."""
     value = str(runway_id).strip().upper()
     if value.startswith("RW"):
         value = value[2:]
@@ -28,7 +28,7 @@ def normalize_runway_id(runway_id: str) -> str:
     if not 1 <= number <= 36:
         raise ValueError(f"跑道号超出范围: {runway_id!r}")
 
-    return f"{number:02d}{match.group(2)}" if match.group(2) else str(number)
+    return f"{number:02d}{match.group(2)}"
 
 
 def opposite_runway_id(runway_id: str) -> str:
@@ -41,7 +41,7 @@ def opposite_runway_id(runway_id: str) -> str:
     number = int(match.group(1))
     opposite_number = ((number + 18 - 1) % 36) + 1
     opposite_suffix = {"L": "R", "R": "L", "C": "C", "": ""}[match.group(2)]
-    return f"{opposite_number:02d}{opposite_suffix}" if opposite_suffix else str(opposite_number)
+    return f"{opposite_number:02d}{opposite_suffix}"
 
 
 def require_existing_file(path: str | Path, label: str) -> Path:

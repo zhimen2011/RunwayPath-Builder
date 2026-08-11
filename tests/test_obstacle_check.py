@@ -36,8 +36,11 @@ from runway_path_builder.services.obstacle_check import (
     OFFSET_OUTPUT_OFFSET_ONLY,
     OFFSET_OUTPUT_ORIGINAL_AND_OFFSET,
     OFFSET_OUTPUT_ORIGINAL_ONLY,
+    NearbySearchDatabase,
     check_obstacles_for_airport,
+    locate_manual_ft_obstacle_nearby_databases,
     locate_manual_ft_obstacle_nearby_airports,
+    locate_manual_point_nearby_databases,
     locate_manual_point_nearby_airports,
     locate_manual_reference_polar_ft_points_for_airport,
     locate_manual_reference_polar_points_for_airport,
@@ -165,7 +168,7 @@ class ObstacleCheckTest(unittest.TestCase):
         )
 
         self.assertEqual(len(result.checks), 2)
-        runway_9 = next(check for check in result.checks if check.runway_id == "9")
+        runway_9 = next(check for check in result.checks if check.runway_id == "09")
         runway_27 = next(check for check in result.checks if check.runway_id == "27")
         self.assertTrue(runway_9.is_inside)
         self.assertTrue(runway_9.is_intruding)
@@ -194,7 +197,7 @@ class ObstacleCheckTest(unittest.TestCase):
             [obstacle],
             self.parameters,
         )
-        plain_runway_9 = next(check for check in plain_result.checks if check.runway_id == "9")
+        plain_runway_9 = next(check for check in plain_result.checks if check.runway_id == "09")
         self.assertFalse(plain_runway_9.is_inside)
 
         offset_result = check_obstacles_for_airport(
@@ -207,12 +210,12 @@ class ObstacleCheckTest(unittest.TestCase):
         original_runway_9 = next(
             check
             for check in offset_result.checks
-            if check.runway_id == "9" and check.scenario_id == "original"
+            if check.runway_id == "09" and check.scenario_id == "original"
         )
         runway_9 = next(
             check
             for check in offset_result.checks
-            if check.runway_id == "9" and check.scenario_id == "offset"
+            if check.runway_id == "09" and check.scenario_id == "offset"
         )
 
         self.assertFalse(original_runway_9.is_inside)
@@ -273,7 +276,7 @@ class ObstacleCheckTest(unittest.TestCase):
         )
 
         runway_9_scenarios = [
-            check.scenario_id for check in result.checks if check.runway_id == "9"
+            check.scenario_id for check in result.checks if check.runway_id == "09"
         ]
         runway_27_scenarios = [
             check.scenario_id for check in result.checks if check.runway_id == "27"
@@ -299,8 +302,8 @@ class ObstacleCheckTest(unittest.TestCase):
             runway_offset_output_modes={"09": OFFSET_OUTPUT_ORIGINAL_ONLY},
         )
 
-        self.assertEqual([area.runway_id for area in result.areas], ["9"])
-        self.assertEqual({check.runway_id for check in result.checks}, {"9"})
+        self.assertEqual([area.runway_id for area in result.areas], ["09"])
+        self.assertEqual({check.runway_id for check in result.checks}, {"09"})
         self.assertEqual(result.skipped_runways, [])
 
     def test_aip_check_uses_per_runway_scenario_modes(self):
@@ -327,9 +330,9 @@ class ObstacleCheckTest(unittest.TestCase):
 
         scenarios_by_runway = {
             runway_id: [area.scenario_id for area in result.areas if area.runway_id == runway_id]
-            for runway_id in {"9", "27"}
+            for runway_id in {"09", "27"}
         }
-        self.assertEqual(scenarios_by_runway["9"], ["original", "offset"])
+        self.assertEqual(scenarios_by_runway["09"], ["original", "offset"])
         self.assertEqual(scenarios_by_runway["27"], ["offset"])
 
     def test_aip_check_uses_manual_magnetic_variation_override(self):
@@ -489,7 +492,7 @@ class ObstacleCheckTest(unittest.TestCase):
             self.parameters,
             clearway_lengths_m={"9": 300.0},
         )
-        runway_9 = next(check for check in result.checks if check.runway_id == "9")
+        runway_9 = next(check for check in result.checks if check.runway_id == "09")
 
         self.assertFalse(runway_9.is_inside)
         self.assertEqual(runway_9.reason, "位于净空道内/保护区起点前")
@@ -515,7 +518,7 @@ class ObstacleCheckTest(unittest.TestCase):
             self.parameters,
             clearway_lengths_m={"9": 300.0},
         )
-        runway_9 = next(check for check in result.checks if check.runway_id == "9")
+        runway_9 = next(check for check in result.checks if check.runway_id == "09")
 
         self.assertTrue(runway_9.is_inside)
         self.assertAlmostEqual(runway_9.along_track_m, 1_000.0, delta=1.0)
@@ -538,7 +541,7 @@ class ObstacleCheckTest(unittest.TestCase):
             self.parameters,
             arp_reference=self.arp_reference,
         )
-        runway_9 = next(check for check in result.checks if check.runway_id == "9")
+        runway_9 = next(check for check in result.checks if check.runway_id == "09")
 
         self.assertTrue(runway_9.is_inside)
         self.assertFalse(runway_9.is_intruding)
@@ -561,7 +564,7 @@ class ObstacleCheckTest(unittest.TestCase):
             strict_parameters,
             arp_reference=self.arp_reference,
         )
-        strict_runway_9 = next(check for check in strict_result.checks if check.runway_id == "9")
+        strict_runway_9 = next(check for check in strict_result.checks if check.runway_id == "09")
         self.assertTrue(strict_runway_9.is_intruding)
 
     def test_obstacle_on_vertical_profile_is_intruding(self):
@@ -580,7 +583,7 @@ class ObstacleCheckTest(unittest.TestCase):
             self.parameters,
             arp_reference=self.arp_reference,
         )
-        runway_9 = next(check for check in result.checks if check.runway_id == "9")
+        runway_9 = next(check for check in result.checks if check.runway_id == "09")
 
         self.assertTrue(runway_9.is_inside)
         self.assertTrue(runway_9.is_intruding)
@@ -607,7 +610,7 @@ class ObstacleCheckTest(unittest.TestCase):
             self.parameters,
             arp_reference=self.arp_reference,
         )
-        runway_9 = next(check for check in result.checks if check.runway_id == "9")
+        runway_9 = next(check for check in result.checks if check.runway_id == "09")
 
         self.assertTrue(runway_9.is_inside)
         self.assertFalse(runway_9.is_intruding)
@@ -640,7 +643,7 @@ class ObstacleCheckTest(unittest.TestCase):
             self.parameters,
             arp_reference=self.arp_reference,
         )
-        runway_9 = next(check for check in result.checks if check.runway_id == "9")
+        runway_9 = next(check for check in result.checks if check.runway_id == "09")
 
         self.assertFalse(runway_9.is_inside)
         self.assertEqual(runway_9.side, "右侧")
@@ -671,7 +674,7 @@ class ObstacleCheckTest(unittest.TestCase):
             source_headers=["原始编号", "障碍物名称"],
             boundary_inclusion_margin_m=30.0,
         )
-        runway_9 = next(check for check in result.checks if check.runway_id == "9")
+        runway_9 = next(check for check in result.checks if check.runway_id == "09")
 
         self.assertTrue(runway_9.is_inside)
         self.assertTrue(runway_9.is_boundary_review)
@@ -730,7 +733,7 @@ class ObstacleCheckTest(unittest.TestCase):
             self.parameters,
             boundary_inclusion_margin_m=30.0,
         )
-        runway_9 = next(check for check in result.checks if check.runway_id == "9")
+        runway_9 = next(check for check in result.checks if check.runway_id == "09")
 
         self.assertFalse(runway_9.is_inside)
         self.assertFalse(runway_9.is_boundary_review)
@@ -790,7 +793,7 @@ class ObstacleCheckTest(unittest.TestCase):
         )
 
         self.assertTrue(result.has_matches)
-        match = next(match for match in result.matches if match.check.runway_id == "9")
+        match = next(match for match in result.matches if match.check.runway_id == "09")
         self.assertIn("DER点与反算跑道末端相差 6.00 m", match.check.der_warning_note)
 
         export_manual_ft_obstacle_search_xlsx(result, self.nearby_output_path)
@@ -802,7 +805,7 @@ class ObstacleCheckTest(unittest.TestCase):
                 for row in range(1, summary_sheet.max_row + 1)
             }
             self.assertIn("DER提示", summary_rows)
-            self.assertIn("ZABC RWY9", summary_rows["DER提示"])
+            self.assertIn("ZABC RWY09", summary_rows["DER提示"])
             self.assertIn("DER点与反算跑道末端相差 6.00 m", summary_rows["DER提示"])
             self.assertIn("现基于反算的跑道末端进行计算", summary_rows["DER提示"])
         finally:
@@ -834,7 +837,7 @@ class ObstacleCheckTest(unittest.TestCase):
                 ["障碍物筛选-待检查", "校核摘要", "校核结果", "未校验跑道"],
             )
             control_sheet = workbook["障碍物筛选-待检查"]
-            self.assertEqual(control_sheet.cell(1, 1).value, "9跑道计算出来的控制障碍物")
+            self.assertEqual(control_sheet.cell(1, 1).value, "09跑道计算出来的控制障碍物")
             self.assertEqual(
                 [control_sheet.cell(3, column).value for column in range(1, 6)],
                 ["序号", "名称", "高", "距离", "备注"],
@@ -944,7 +947,7 @@ class ObstacleCheckTest(unittest.TestCase):
         self.assertEqual(len(result.matches), 1)
         match = result.matches[0]
         self.assertEqual(match.airport_icao, "ZABC")
-        self.assertEqual(match.check.runway_id, "9")
+        self.assertEqual(match.check.runway_id, "09")
         self.assertTrue(match.check.is_inside)
         self.assertAlmostEqual(match.check.along_track_m, 1_000.0, delta=1.0)
 
@@ -955,11 +958,11 @@ class ObstacleCheckTest(unittest.TestCase):
             self.assertEqual(workbook.sheetnames, ["定位摘要", "命中航径区", "人工复核"])
             matches_sheet = workbook["命中航径区"]
             self.assertEqual(matches_sheet.cell(2, 1).value, "ZABC")
-            self.assertEqual(matches_sheet.cell(2, 2).value, "9")
+            self.assertEqual(matches_sheet.cell(2, 2).value, "09")
         finally:
             workbook.close()
         kml_text = self.nearby_kml_path.read_text(encoding="utf-8")
-        self.assertIn("ZABC RWY 9", kml_text)
+        self.assertIn("ZABC RWY 09", kml_text)
         self.assertNotIn("RWY 27", kml_text)
 
     def test_screens_manual_coordinate_without_elevation(self):
@@ -978,7 +981,7 @@ class ObstacleCheckTest(unittest.TestCase):
         self.assertEqual(len(result.matches), 1)
         match = result.matches[0]
         self.assertEqual(match.airport_icao, "ZABC")
-        self.assertEqual(match.check.runway_id, "9")
+        self.assertEqual(match.check.runway_id, "09")
         self.assertEqual(match.check.horizontal_status, "在保护区内")
         self.assertAlmostEqual(match.check.along_track_m, 1_000.0, delta=1.0)
         self.assertAlmostEqual(match.check.cross_track_distance_m, 0.0, delta=0.1)
@@ -1147,14 +1150,14 @@ class ObstacleCheckTest(unittest.TestCase):
         self.assertEqual(len(screening.point_results), 1)
         point = screening.points[0]
         self.assertEqual(point.source_airport_icao, "ZABC")
-        self.assertEqual(point.source_runway_id, "9")
+        self.assertEqual(point.source_runway_id, "09")
         self.assertAlmostEqual(point.threshold_latitude, 0.0)
         self.assertAlmostEqual(point.threshold_longitude, 0.0)
         self.assertAlmostEqual(point.true_bearing_deg, 90.0)
         self.assertIn("MAG 92.000", point.original_input)
         match = screening.point_results[0].search_result.matches[0]
         self.assertEqual(match.airport_icao, "ZABC")
-        self.assertEqual(match.check.runway_id, "9")
+        self.assertEqual(match.check.runway_id, "09")
         self.assertAlmostEqual(match.check.along_track_m, 1_000.0, delta=1.0)
 
         final = locate_manual_runway_polar_ft_points_nearby_airports(
@@ -1177,20 +1180,20 @@ class ObstacleCheckTest(unittest.TestCase):
             points_sheet = workbook["反算点"]
             self.assertEqual(points_sheet.cell(2, 1).value, "P1")
             self.assertEqual(points_sheet.cell(2, 2).value, "ZABC")
-            self.assertEqual(points_sheet.cell(2, 3).value, "RWY9 THR")
+            self.assertEqual(points_sheet.cell(2, 3).value, "RWY09 THR")
             matches_sheet = workbook["命中航径区"]
             self.assertEqual(matches_sheet.cell(2, 1).value, "P1")
             self.assertEqual(matches_sheet.cell(2, 9).value, "ZABC")
-            self.assertEqual(matches_sheet.cell(2, 10).value, "9")
+            self.assertEqual(matches_sheet.cell(2, 10).value, "09")
             headers = [cell.value for cell in matches_sheet[1]]
             self.assertIn("跑道末端", headers)
             self.assertNotIn("DER 跑道端", headers)
-            self.assertEqual(matches_sheet.cell(2, headers.index("跑道末端") + 1).value, "跑道末端")
+            self.assertEqual(matches_sheet.cell(2, headers.index("跑道末端") + 1).value, "RWY27")
         finally:
             workbook.close()
         kml_text = polar_kml_path.read_text(encoding="utf-8")
         self.assertIn("P1 MAG 92.000 DIST 1000.0m", kml_text)
-        self.assertIn("ZABC RWY 9", kml_text)
+        self.assertIn("ZABC RWY 09", kml_text)
         self.assertNotIn("DER RWY27", kml_text)
 
     def test_reference_point_polar_screening_uses_user_magnetic_variation_and_exports(self):
@@ -1215,7 +1218,7 @@ class ObstacleCheckTest(unittest.TestCase):
         self.assertIn("REF", point.original_input)
         match = screening.point_results[0].search_result.matches[0]
         self.assertEqual(match.airport_icao, "ZABC")
-        self.assertEqual(match.check.runway_id, "9")
+        self.assertEqual(match.check.runway_id, "09")
         self.assertAlmostEqual(match.check.along_track_m, 1_000.0, delta=1.0)
 
         override = locate_manual_reference_polar_points_for_airport(
@@ -1256,12 +1259,12 @@ class ObstacleCheckTest(unittest.TestCase):
             self.assertEqual(matches_sheet.cell(2, 7).value, -2)
             self.assertEqual(matches_sheet.cell(2, 8).value, 90)
             self.assertEqual(matches_sheet.cell(2, 11).value, "ZABC")
-            self.assertEqual(matches_sheet.cell(2, 12).value, "9")
+            self.assertEqual(matches_sheet.cell(2, 12).value, "09")
         finally:
             workbook.close()
         kml_text = reference_kml_path.read_text(encoding="utf-8")
         self.assertIn("P1 REF MAG 92.000 DIST 1000.0m", kml_text)
-        self.assertIn("ZABC RWY9", kml_text)
+        self.assertIn("ZABC RWY09", kml_text)
         self.assertIn("-2.000 deg", kml_text)
 
     def test_horizontal_screening_keeps_hit_when_der_elevation_is_missing(self):
@@ -1298,7 +1301,7 @@ class ObstacleCheckTest(unittest.TestCase):
         self.assertEqual(len(result.matches), 1)
         match = result.matches[0]
         self.assertEqual(match.airport_icao, "ZABC")
-        self.assertEqual(match.check.runway_id, "9")
+        self.assertEqual(match.check.runway_id, "09")
         self.assertAlmostEqual(match.check.der_elevation_ft, 100.0)
         self.assertAlmostEqual(match.check.height_difference_ft, 100.0)
         self.assertAlmostEqual(match.check.along_track_m, 1_000.0, delta=1.0)
@@ -1324,21 +1327,23 @@ class ObstacleCheckTest(unittest.TestCase):
                     "命中跑道及跑道末端高度",
                     "障碍物相对跑道末端高差",
                     "障碍物距跑道末端距离",
+                    "导航数据库来源",
                     "重要提示",
                 ],
             )
             self.assertEqual(summary_sheet.cell(2, 2).value, "ZABC")
-            self.assertEqual(summary_sheet.cell(3, 2).value, "ZABC RWY9 跑道末端: 100.00 ft")
-            self.assertEqual(summary_sheet.cell(4, 2).value, "ZABC RWY9: 100.00 ft")
-            self.assertEqual(summary_sheet.cell(5, 2).value, "ZABC RWY9: 1000.00 m")
-            self.assertIn("跑道末端位置及高度使用导航数据库数据", summary_sheet.cell(6, 2).value)
-            self.assertIn("请以航图数据为准", summary_sheet.cell(6, 2).value)
+            self.assertEqual(summary_sheet.cell(3, 2).value, "ZABC RWY09 跑道末端: 100.00 ft")
+            self.assertEqual(summary_sheet.cell(4, 2).value, "ZABC RWY09: 100.00 ft")
+            self.assertEqual(summary_sheet.cell(5, 2).value, "ZABC RWY09: 1000.00 m")
+            self.assertEqual(summary_sheet.cell(6, 2).value, "当前导航库")
+            self.assertIn("跑道末端位置及高度使用导航数据库数据", summary_sheet.cell(7, 2).value)
+            self.assertIn("请以航图数据为准", summary_sheet.cell(7, 2).value)
 
             matches_sheet = workbook["命中航径区"]
             headers = [cell.value for cell in matches_sheet[1]]
             self.assertIn("跑道末端", headers)
             self.assertNotIn("DER 跑道端", headers)
-            self.assertEqual(matches_sheet.cell(2, headers.index("跑道末端") + 1).value, "跑道末端")
+            self.assertEqual(matches_sheet.cell(2, headers.index("跑道末端") + 1).value, "RWY27")
             self.assertIn("相对跑道末端高差（ft）", headers)
             self.assertIn("剖面允许海拔（ft）", headers)
             self.assertEqual(matches_sheet.cell(2, headers.index("相对跑道末端高差（ft）") + 1).value, 100)
@@ -1346,9 +1351,9 @@ class ObstacleCheckTest(unittest.TestCase):
             workbook.close()
         kml_text = self.nearby_kml_path.read_text(encoding="utf-8")
         self.assertIn("障碍物所在的机场: ZABC", kml_text)
-        self.assertIn("命中跑道及跑道末端高度: ZABC RWY9 跑道末端: 100.00 ft", kml_text)
-        self.assertIn("障碍物相对跑道末端高差: ZABC RWY9: 100.00 ft", kml_text)
-        self.assertIn("障碍物距跑道末端距离: ZABC RWY9: 1000.00 m", kml_text)
+        self.assertIn("命中跑道及跑道末端高度: ZABC RWY09 跑道末端: 100.00 ft", kml_text)
+        self.assertIn("障碍物相对跑道末端高差: ZABC RWY09: 100.00 ft", kml_text)
+        self.assertIn("障碍物距跑道末端距离: ZABC RWY09: 1000.00 m", kml_text)
         self.assertIn(
             "重要提示: 跑道末端位置及高度使用导航数据库数据，且未考虑净空道或停止道，需进行人工复核，并请以航图数据为准。",
             kml_text,
@@ -1409,7 +1414,7 @@ class ObstacleCheckTest(unittest.TestCase):
         try:
             reviews_sheet = workbook["人工复核"]
             self.assertEqual(reviews_sheet.cell(2, 1).value, "ZABC")
-            self.assertEqual(reviews_sheet.cell(2, 2).value, "9")
+            self.assertEqual(reviews_sheet.cell(2, 2).value, "09")
         finally:
             workbook.close()
         kml_text = self.nearby_kml_path.read_text(encoding="utf-8")
@@ -1433,6 +1438,66 @@ class ObstacleCheckTest(unittest.TestCase):
 
         self.assertEqual(result.candidate_airport_icaos, [])
         self.assertEqual(result.matches, [])
+
+    def test_nearby_coordinate_falls_back_to_another_imported_database(self):
+        fallback_path = self.work_dir / "fallback.sqlite"
+        source = sqlite3.connect(self.db_path)
+        target = sqlite3.connect(fallback_path)
+        source.backup(target)
+        target.close()
+        source.close()
+        conn = sqlite3.connect(self.db_path)
+        conn.execute("UPDATE airport SET latitude = 2, longitude = 2")
+        conn.execute("UPDATE runway SET latitude = 2, longitude = 2")
+        conn.commit()
+        conn.close()
+        point = destination_point(0.0, 0.0, 90.0, 1_000.0)
+        databases = [
+            NearbySearchDatabase(self.db_path, "主库", "primary"),
+            NearbySearchDatabase(fallback_path, "备用库", "fallback"),
+        ]
+
+        screening = locate_manual_point_nearby_databases(
+            databases,
+            point.lat,
+            point.lon,
+            self.parameters,
+        )
+        self.assertTrue(screening.has_matches)
+        self.assertTrue(screening.fallback_used)
+        self.assertEqual(screening.searched_database_names, ["主库", "备用库"])
+        self.assertEqual(screening.matches[0].source_database_name, "备用库")
+
+        final = locate_manual_ft_obstacle_nearby_databases(
+            databases,
+            point.lat,
+            point.lon,
+            200.0,
+            self.parameters,
+        )
+        self.assertEqual(len(final.matches), 1)
+        self.assertEqual(final.matches[0].source_database_name, "备用库")
+
+    def test_nearby_coordinate_keeps_primary_database_when_it_hits(self):
+        fallback_path = self.work_dir / "fallback.sqlite"
+        source = sqlite3.connect(self.db_path)
+        target = sqlite3.connect(fallback_path)
+        source.backup(target)
+        target.close()
+        source.close()
+        point = destination_point(0.0, 0.0, 90.0, 1_000.0)
+        result = locate_manual_point_nearby_databases(
+            [
+                NearbySearchDatabase(self.db_path, "主库", "primary"),
+                NearbySearchDatabase(fallback_path, "备用库", "fallback"),
+            ],
+            point.lat,
+            point.lon,
+            self.parameters,
+        )
+        self.assertEqual(result.searched_database_names, ["主库"])
+        self.assertFalse(result.fallback_used)
+        self.assertEqual(result.matches[0].source_database_name, "主库")
 
     def test_nearby_search_uses_fixed_100km_runway_endpoint_radius(self):
         point = destination_point(0.0, 0.0, 90.0, 150_000.0)
@@ -1532,6 +1597,94 @@ class ObstacleCheckTest(unittest.TestCase):
 
         self.assertIn("Obstacles Intruding Departure Profiles (1)", kml_text)
         self.assertIn("Obstacles Outside Horizontal Protection Areas (0)", kml_text)
+
+
+    def test_missing_obstacle_elevation_is_collected_as_input_issue(self):
+        obstacle = ObstacleRecord(
+            identifier="missing-height",
+            name="missing height",
+            elevation_m=None,
+            latitude=0.0,
+            longitude=0.0,
+        )
+
+        result = check_obstacles_for_airport(
+            self.db_path,
+            "ZABC",
+            [obstacle],
+            self.parameters,
+        )
+
+        self.assertEqual(result.valid_obstacle_count, 0)
+        self.assertEqual(len(result.input_issues), 1)
+        self.assertIn("海拔高度", result.input_issues[0].message)
+
+    def test_force_all_databases_drops_primary_review_when_fallback_matches(self):
+        fallback_path = self.work_dir / "fallback-complete.sqlite"
+        source = sqlite3.connect(self.db_path)
+        target = sqlite3.connect(fallback_path)
+        source.backup(target)
+        target.close()
+        source.close()
+        primary = sqlite3.connect(self.db_path)
+        primary.execute("UPDATE runway SET elevation = NULL WHERE identifier = 'RW27'")
+        primary.commit()
+        primary.close()
+        point = destination_point(0.0, 0.0, 90.0, 1_000.0)
+
+        result = locate_manual_ft_obstacle_nearby_databases(
+            [
+                NearbySearchDatabase(self.db_path, "主库", "primary"),
+                NearbySearchDatabase(fallback_path, "备用库", "fallback"),
+            ],
+            point.lat,
+            point.lon,
+            200.0,
+            self.parameters,
+            force_all_databases=True,
+        )
+
+        self.assertEqual(len(result.matches), 1)
+        self.assertEqual(result.matches[0].source_database_name, "备用库")
+        self.assertEqual(result.manual_reviews, [])
+
+    def test_aip_service_reports_monotonic_progress_and_honors_cancel(self):
+        obstacle = ObstacleRecord(
+            identifier="progress",
+            name="progress",
+            elevation_m=100.0,
+            latitude=0.0,
+            longitude=0.0,
+        )
+        progress: list[int] = []
+        check_obstacles_for_airport(
+            self.db_path,
+            "ZABC",
+            [obstacle],
+            self.parameters,
+            progress_callback=lambda value, _text: progress.append(value),
+        )
+        self.assertEqual(progress, sorted(progress))
+        self.assertTrue(progress)
+
+        with self.assertRaises(InterruptedError):
+            check_obstacles_for_airport(
+                self.db_path,
+                "ZABC",
+                [obstacle],
+                self.parameters,
+                cancel_check=lambda: True,
+            )
+
+    def test_manual_nearby_search_honors_cancel_before_database_access(self):
+        with self.assertRaises(InterruptedError):
+            locate_manual_point_nearby_databases(
+                [NearbySearchDatabase(self.db_path, "主库", "primary")],
+                0.0,
+                0.0,
+                self.parameters,
+                cancel_check=lambda: True,
+            )
 
 
 if __name__ == "__main__":

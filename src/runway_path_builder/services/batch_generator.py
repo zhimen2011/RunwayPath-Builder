@@ -11,6 +11,7 @@ from runway_path_builder.exporters.kml_exporter import (
     export_combined_path_areas_kml,
     export_path_area_kml,
 )
+from runway_path_builder.exporters.output_transaction import write_output_group
 from runway_path_builder.parsers.nav_database import create_nav_parser
 from runway_path_builder.services.runway_path_area import (
     PathAreaParameters,
@@ -62,6 +63,7 @@ def generate_airport_runway_path_areas(
     include_combined: bool = True,
     offset_magnetic_bearings: Mapping[str, float] | None = None,
     clearway_lengths_m: Mapping[str, float] | None = None,
+    confirm_callback=None,
 ) -> AirportGenerationResult:
     """Generate KML files for every runway end at an airport."""
     return generate_selected_runway_path_areas(
@@ -74,6 +76,7 @@ def generate_airport_runway_path_areas(
         include_combined=include_combined,
         offset_magnetic_bearings=offset_magnetic_bearings,
         clearway_lengths_m=clearway_lengths_m,
+        confirm_callback=confirm_callback,
     )
 
 
@@ -88,6 +91,7 @@ def generate_selected_runway_path_areas(
     include_combined: bool = True,
     offset_magnetic_bearings: Mapping[str, float] | None = None,
     clearway_lengths_m: Mapping[str, float] | None = None,
+    confirm_callback=None,
 ) -> AirportGenerationResult:
     """Generate individual and/or combined KML files for selected runway ends."""
     normalized_icao = normalize_airport_icao(airport_icao)
@@ -137,7 +141,6 @@ def generate_selected_runway_path_areas(
                 output_path = None
                 if include_individual:
                     output_path = target_dir / f"{normalized_icao}_RWY{runway.runway_id}_path_area_{_length_label(params.length_m)}.kml"
-                    export_path_area_kml(area, output_path)
                 runway_results.append(
                     RunwayGenerationResult(
                         runway_id=runway.runway_id,
@@ -159,11 +162,26 @@ def generate_selected_runway_path_areas(
     if include_combined and generated_areas:
         combined_label = "selected_runways" if selected_ids is not None else "all_runways"
         combined_path = target_dir / f"{normalized_icao}_{combined_label}_path_area_{_length_label(params.length_m)}.kml"
-        export_combined_path_areas_kml(
-            generated_areas,
-            combined_path,
-            f"{normalized_icao} All Runways Takeoff Path Areas {_length_label(params.length_m)}",
+    outputs = [
+        (result.output_path, lambda path, area=result.area: export_path_area_kml(area, path))
+        for result in runway_results
+        if result.output_path is not None and result.area is not None
+    ]
+    if combined_path is not None:
+        outputs.append(
+            (
+                combined_path,
+                lambda path: export_combined_path_areas_kml(
+                    generated_areas,
+                    path,
+                    f"{normalized_icao} All Runways Takeoff Path Areas {_length_label(params.length_m)}",
+                ),
+            )
         )
+    output_paths = [path for path, _writer in outputs]
+    if output_paths and confirm_callback is not None and not confirm_callback(output_paths):
+        raise InterruptedError("已取消 KML 生成")
+    write_output_group(outputs)
 
     return AirportGenerationResult(
         airport_icao=normalized_icao,

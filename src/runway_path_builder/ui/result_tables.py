@@ -72,6 +72,7 @@ MANUAL_FT_RESULT_COLUMNS = [
     "相对侧",
     "剖面允许海拔 (ft)",
     "净空余量 (ft)",
+    "导航库",
     "原因",
 ]
 MANUAL_FT_SELECTION_COLUMNS = ["选择", *MANUAL_FT_RESULT_COLUMNS]
@@ -282,7 +283,7 @@ class ObstacleResultTable(QTableWidget):
     def show_horizontal_nearby_result(self, result: NearbyAirportHorizontalSearchResult) -> None:
         self._set_headers(MANUAL_FT_SELECTION_COLUMNS)
         self.setRowCount(0)
-        display_name = "手工坐标"
+        display_name = result.point.faa_case.asn if result.point.faa_case is not None else "手工坐标"
         coordinate_text = _format_compact_dms_coordinate(result.point.latitude, result.point.longitude)
         for match_index, match in enumerate(result.matches):
             check = match.check
@@ -303,6 +304,7 @@ class ObstacleResultTable(QTableWidget):
                     check.side,
                     "",
                     "",
+                    _source_database_name(match),
                     check.reason,
                 ],
                 "horizontal_clear",
@@ -357,6 +359,7 @@ class ObstacleResultTable(QTableWidget):
                         check.side,
                         "",
                         "",
+                        _source_database_name(match),
                         check.reason,
                     ],
                     "horizontal_clear",
@@ -442,7 +445,7 @@ class ObstacleResultTable(QTableWidget):
     def show_manual_ft_nearby_result(self, result: NearbyAirportManualFtSearchResult) -> None:
         self._set_headers(MANUAL_FT_SELECTION_COLUMNS)
         self.setRowCount(0)
-        display_name = "手工坐标"
+        display_name = result.obstacle.faa_case.asn if result.obstacle.faa_case is not None else "手工坐标"
         coordinate_text = _format_compact_dms_coordinate(result.obstacle.latitude, result.obstacle.longitude)
         for match_index, match in enumerate(result.matches):
             check = match.check
@@ -463,6 +466,7 @@ class ObstacleResultTable(QTableWidget):
                     check.side,
                     _format_optional_number(check.profile_elevation_ft),
                     _format_optional_number(check.vertical_clearance_ft),
+                    _source_database_name(match),
                     check.final_reason,
                 ],
                 _manual_ft_check_classification(check),
@@ -491,6 +495,7 @@ class ObstacleResultTable(QTableWidget):
                     check.side,
                     _format_optional_number(check.profile_elevation_ft),
                     _format_optional_number(check.vertical_clearance_ft),
+                    _source_database_name(review),
                     check.final_reason,
                 ],
                 "manual_review",
@@ -550,6 +555,7 @@ class ObstacleResultTable(QTableWidget):
                         check.side,
                         _format_optional_number(check.profile_elevation_ft),
                         _format_optional_number(check.vertical_clearance_ft),
+                        _source_database_name(match),
                         check.final_reason,
                     ],
                     _manual_ft_check_classification(check),
@@ -579,6 +585,7 @@ class ObstacleResultTable(QTableWidget):
                         check.side,
                         _format_optional_number(check.profile_elevation_ft),
                         _format_optional_number(check.vertical_clearance_ft),
+                        _source_database_name(review),
                         check.final_reason,
                     ],
                     "manual_review",
@@ -783,6 +790,7 @@ class ObstacleResultTable(QTableWidget):
         classification: str,
         row_ref: ManualResultSelectionRef | None = None,
     ) -> None:
+        values = self._normalized_result_values(values)
         row = self.rowCount()
         self.insertRow(row)
         selection_column = self._column_index("选择")
@@ -820,6 +828,16 @@ class ObstacleResultTable(QTableWidget):
                     item.setForeground(QBrush(QColor("#64748b")))
             self.setItem(row, column, item)
 
+    def _normalized_result_values(self, values: list[str]) -> list[str]:
+        """Keep every result aligned to its named table schema."""
+        selection_column = self._column_index("选择")
+        expected = self.columnCount() - (1 if selection_column == 0 else 0)
+        if selection_column == 0 and expected == len(MANUAL_FT_RESULT_COLUMNS) and len(values) == expected - 1:
+            values = [*values[:15], "", *values[15:]]
+        if len(values) != expected:
+            raise ValueError(f"结果表列数不匹配：需要 {expected} 列，实际 {len(values)} 列")
+        return values
+
 
 def _check_classification(check) -> str:
     if check.is_intruding:
@@ -842,7 +860,7 @@ def _manual_ft_check_classification(check) -> str:
 
 
 def _manual_runway_end_label(check) -> str:
-    return "跑道末端" if check.der_runway_id else ""
+    return f"RWY{check.der_runway_id}" if check.der_runway_id else ""
 
 
 def _format_compact_dms_coordinate(latitude: float | None, longitude: float | None) -> str:
@@ -853,6 +871,11 @@ def _format_compact_dms_coordinate(latitude: float | None, longitude: float | No
     if not latitude_text or not longitude_text:
         return ""
     return f"{latitude_text} {longitude_text}"
+
+
+def _source_database_name(match) -> str:
+    """Return an auditable source label while keeping single-database results clear."""
+    return str(getattr(match, "source_database_name", "") or "当前导航库")
 
 
 def _format_compact_dms(value: float, axis: str) -> str:

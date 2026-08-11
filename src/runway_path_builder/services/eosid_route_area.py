@@ -318,7 +318,7 @@ def _sample_centerline(centerline: list[GeoPoint], step_m: float) -> list[GeoPoi
                 GeoPoint(
                     lat=destination.lat,
                     lon=destination.lon,
-                    alt_m=end.alt_m,
+                    alt_m=start.alt_m + (end.alt_m - start.alt_m) * (distance_on_segment / segment_length),
                     distance_m=start.distance_m + distance_on_segment,
                 )
             )
@@ -378,17 +378,29 @@ def _point_in_polygon(point: GeoPoint, polygon: list[GeoPoint]) -> bool:
         return True
 
     inside = False
-    x = point.lon
+    unwrapped_longitudes = [ring[0].lon]
+    for vertex in ring[1:]:
+        unwrapped_longitudes.append(
+            _unwrap_longitude(vertex.lon, unwrapped_longitudes[-1])
+        )
+    x = _unwrap_longitude(point.lon, unwrapped_longitudes[0])
     y = point.lat
-    for start, end in zip(ring, ring[1:]):
+    for index, (start, end) in enumerate(zip(ring, ring[1:])):
         y1 = start.lat
         y2 = end.lat
         if (y1 > y) == (y2 > y):
             continue
-        x_intersection = start.lon + (y - y1) * (end.lon - start.lon) / (y2 - y1)
+        x1 = unwrapped_longitudes[index]
+        x2 = unwrapped_longitudes[index + 1]
+        x_intersection = x1 + (y - y1) * (x2 - x1) / (y2 - y1)
         if x_intersection >= x:
             inside = not inside
     return inside
+
+
+def _unwrap_longitude(longitude: float, reference: float) -> float:
+    """Return the equivalent longitude closest to a reference meridian."""
+    return reference + ((longitude - reference + 180.0) % 360.0) - 180.0
 
 
 def _point_on_polygon_boundary(point: GeoPoint, ring: list[GeoPoint]) -> bool:

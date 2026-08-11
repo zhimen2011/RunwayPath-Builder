@@ -8,6 +8,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
 from runway_path_builder.parsers.sqlite_nav_parser import SQLiteNavParser
+from runway_path_builder.services.geometry import destination_point, haversine_m
 
 
 class SQLiteNavParserTest(unittest.TestCase):
@@ -154,8 +155,8 @@ class SQLiteNavParserTest(unittest.TestCase):
             context = parser.get_departure_runway_context("ZABC", "09")
 
         self.assertEqual(airport.icao, "ZABC")
-        self.assertEqual([runway.runway_id for runway in runways], ["9", "27"])
-        self.assertEqual(context.departure_runway.runway_id, "9")
+        self.assertEqual([runway.runway_id for runway in runways], ["09", "27"])
+        self.assertEqual(context.departure_runway.runway_id, "09")
         self.assertEqual(context.der_runway.runway_id, "27")
         self.assertAlmostEqual(context.departure_runway.bearing, 90.0)
 
@@ -183,6 +184,39 @@ class SQLiteNavParserTest(unittest.TestCase):
         self.assertAlmostEqual(airport.elevation, 30.48)
         self.assertAlmostEqual(runway.elevation_m, 30.48)
         self.assertAlmostEqual(runway.elevation_ft, 100.0)
+
+    def test_invalid_runway_row_is_skipped_and_reported(self):
+        conn = sqlite3.connect(self.db_path)
+        conn.execute("UPDATE runway SET identifier = 'INVALID' WHERE runway_id = 3")
+        conn.commit()
+        conn.close()
+
+        with SQLiteNavParser(self.db_path) as parser:
+            runways = parser.get_runways("ZABC")
+            issues = parser.parse_issues()
+
+        self.assertEqual([runway.runway_id for runway in runways], ["27"])
+        self.assertEqual(len(issues), 1)
+        self.assertEqual(issues[0].airport_icao, "ZABC")
+        self.assertEqual(issues[0].error_code, "RUNWAY_INVALID")
+
+    def test_high_latitude_bbox_keeps_point_inside_radius(self):
+        north = destination_point(60.0, 0.0, 0.0, 4_000.0)
+        runway_point = destination_point(north.lat, north.lon, 90.0, 99_900.0)
+        self.assertLess(haversine_m(60.0, 0.0, runway_point.lat, runway_point.lon), 100_000.0)
+        conn = sqlite3.connect(self.db_path)
+        conn.execute("INSERT INTO airport VALUES (99, 'ZHIL', 60, 0, 100, 0)")
+        conn.execute(
+            "INSERT INTO runway VALUES (99, 99, 'RW09', 3000, 90, 100, ?, ?, 45, 0)",
+            (runway_point.lat, runway_point.lon),
+        )
+        conn.commit()
+        conn.close()
+
+        with SQLiteNavParser(self.db_path) as parser:
+            airports = parser.find_airport_icaos_near_runway_ends(60.0, 0.0, 100_000.0)
+
+        self.assertIn("ZHIL", airports)
 
 
 if __name__ == "__main__":

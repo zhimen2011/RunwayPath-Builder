@@ -91,6 +91,10 @@ class ManualObstacleScreen:
     input_mode_combo: QComboBox
     coordinate_box: QGroupBox
     coordinate_edit: QLineEdit
+    faa_box: QGroupBox
+    faa_asn_edit: QLineEdit
+    faa_lookup_button: QPushButton
+    faa_summary_label: QLabel
     polar_box: QGroupBox
     polar_airport_combo: QComboBox
     polar_runway_combo: QComboBox
@@ -498,9 +502,17 @@ def _build_manual_obstacle_screen(owner: QWidget) -> ManualObstacleScreen:
 
     input_mode_combo = QComboBox()
     input_mode_combo.addItem("经纬度坐标", "coordinate")
+    input_mode_combo.addItem("FAA ASN 编号", "faa_asn")
     input_mode_combo.addItem("跑道入口磁方位距离", "runway_polar")
     input_mode_combo.addItem("基准点磁方位距离", "reference_polar")
     coordinate_edit = QLineEdit()
+    faa_asn_edit = QLineEdit()
+    faa_asn_edit.setPlaceholderText("例如 ASN 2026-AWP-13311-OE")
+    faa_lookup_button = QPushButton("查询 FAA")
+    configure_button(owner, faa_lookup_button, QStyle.StandardPixmap.SP_BrowserReload, role="primary")
+    faa_summary_label = QLabel("输入 ASN 后查询 FAA OE/AAA 公开记录。")
+    faa_summary_label.setWordWrap(True)
+    faa_summary_label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
     polar_airport_combo = QComboBox()
     polar_airport_combo.setEditable(True)
     polar_airport_combo.setInsertPolicy(QComboBox.InsertPolicy.NoInsert)
@@ -585,7 +597,7 @@ def _build_manual_obstacle_screen(owner: QWidget) -> ManualObstacleScreen:
     mode_layout.setColumnStretch(1, 1)
     mode_layout.addWidget(QLabel("输入方式"), 0, 0)
     mode_layout.addWidget(input_mode_combo, 0, 1)
-    mode_layout.addWidget(QLabel("初筛仍会检索障碍物附近 100 km 跑道端点。"), 1, 0, 1, 2)
+    mode_layout.addWidget(QLabel("初筛检索障碍物附近 100 km 跑道端点；当前库无水平命中时自动补查其他已导入库。"), 1, 0, 1, 2)
 
     eosid_box = QGroupBox("EOSID 轨迹")
     eosid_layout = QGridLayout(eosid_box)
@@ -604,7 +616,19 @@ def _build_manual_obstacle_screen(owner: QWidget) -> ManualObstacleScreen:
     input_layout.setColumnStretch(1, 1)
     input_layout.addWidget(QLabel("经纬度"), 0, 0)
     input_layout.addWidget(coordinate_edit, 0, 1)
-    input_layout.addWidget(QLabel("检索范围：障碍物附近 100 km 跑道端点。"), 1, 0, 1, 2)
+    input_layout.addWidget(QLabel("检索范围：障碍物附近 100 km 跑道端点；当前库无命中时自动补查其他已导入库。"), 1, 0, 1, 2)
+
+    faa_box = QGroupBox("FAA ASN 障碍物")
+    faa_layout = QGridLayout(faa_box)
+    faa_layout.setContentsMargins(14, 16, 14, 14)
+    faa_layout.setHorizontalSpacing(10)
+    faa_layout.setVerticalSpacing(10)
+    faa_layout.setColumnStretch(1, 1)
+    faa_layout.addWidget(QLabel("FAA ASN"), 0, 0)
+    faa_layout.addWidget(faa_asn_edit, 0, 1)
+    faa_layout.addWidget(faa_lookup_button, 0, 2)
+    faa_layout.addWidget(faa_summary_label, 1, 0, 1, 3)
+    faa_box.setVisible(False)
 
     polar_box = QGroupBox("跑道入口磁方位距离")
     polar_layout = QGridLayout(polar_box)
@@ -734,6 +758,7 @@ def _build_manual_obstacle_screen(owner: QWidget) -> ManualObstacleScreen:
     layout.addWidget(mode_box)
     layout.addWidget(eosid_box)
     layout.addWidget(input_box)
+    layout.addWidget(faa_box)
     layout.addWidget(polar_box)
     layout.addWidget(reference_polar_box)
     layout.addWidget(screen_button)
@@ -744,6 +769,10 @@ def _build_manual_obstacle_screen(owner: QWidget) -> ManualObstacleScreen:
         input_mode_combo=input_mode_combo,
         coordinate_box=input_box,
         coordinate_edit=coordinate_edit,
+        faa_box=faa_box,
+        faa_asn_edit=faa_asn_edit,
+        faa_lookup_button=faa_lookup_button,
+        faa_summary_label=faa_summary_label,
         polar_box=polar_box,
         polar_airport_combo=polar_airport_combo,
         polar_runway_combo=polar_runway_combo,

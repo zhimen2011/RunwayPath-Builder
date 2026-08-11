@@ -75,6 +75,8 @@ class AipRunwayTable(QTableWidget):
         super().__init__(0, len(AIP_RUNWAY_COLUMNS))
         self.magnetic_variation: float | None = None
         self._der_metadata: list[tuple[float, float, float | None]] = []
+        self._nav_true_bearings: list[float] = []
+        self._runway_bearing_modes: list[str] = []
         self._setup()
 
     def _setup(self) -> None:
@@ -103,6 +105,8 @@ class AipRunwayTable(QTableWidget):
         try:
             self.setRowCount(0)
             self._der_metadata.clear()
+            self._nav_true_bearings.clear()
+            self._runway_bearing_modes.clear()
         finally:
             self.blockSignals(False)
 
@@ -111,9 +115,10 @@ class AipRunwayTable(QTableWidget):
         self.blockSignals(True)
         try:
             for row in range(self.rowCount()):
-                if self._runway_magnetic_text(row):
+                if self._runway_bearing_modes[row] == "manual" and self._runway_magnetic_text(row):
                     self._update_runway_true_display(row)
                 else:
+                    self._restore_navigation_true_bearing(row)
                     self._update_runway_magnetic_display(row)
                 self._update_der_coordinate_display(row)
                 self._update_offset_display(row)
@@ -143,6 +148,8 @@ class AipRunwayTable(QTableWidget):
                 der_threshold_displacement_m,
             )
         )
+        self._nav_true_bearings.append(float(runway_true_bearing))
+        self._runway_bearing_modes.append("auto")
         is_available = status == AVAILABLE_STATUS
         runway_magnetic_bearing = self._runway_magnetic_bearing(runway_true_bearing)
         der_elevation_value, der_elevation_unit = self._default_der_elevation(
@@ -208,6 +215,7 @@ class AipRunwayTable(QTableWidget):
         combo = self._scenario_combo(is_available)
         self.setCellWidget(row, COL_SCENARIO, combo)
         combo.currentIndexChanged.connect(lambda _index, widget=combo: self._handle_scenario_changed(widget))
+        self._runway_bearing_modes[row] = "auto"
         self._update_offset_display(row)
 
     def selected_runway_ids(self) -> list[str]:
@@ -225,6 +233,12 @@ class AipRunwayTable(QTableWidget):
         return modes
 
     def runway_magnetic_bearings(self) -> dict[str, float]:
+        """Return every selected row's displayed magnetic bearing.
+
+        This is a presentation/validation view.  Service callers that need
+        actual user overrides must use :meth:`runway_magnetic_bearing_overrides`
+        so automatic display values never become downstream overrides.
+        """
         bearings: dict[str, float] = {}
         for row in range(self.rowCount()):
             if not self._is_selected(row):
@@ -240,6 +254,29 @@ class AipRunwayTable(QTableWidget):
         if bearings and self.magnetic_variation is None:
             raise ValueError("请先在磁差设置中输入机场磁差，才能使用跑道磁方位")
         return bearings
+
+    def runway_magnetic_bearing_overrides(self) -> dict[str, float]:
+        """Return only manually edited runway magnetic-bearing overrides.
+
+        Automatic rows are derived from the navigation database true bearing.
+        Omitting them lets the checking service use that true bearing directly,
+        rather than relying on an equivalent display-value round trip.
+        """
+        overrides: dict[str, float] = {}
+        for row in range(self.rowCount()):
+            if not self._is_selected(row) or self._runway_bearing_modes[row] != "manual":
+                continue
+            runway_id = self._runway_id(row)
+            text = self._runway_magnetic_text(row)
+            if not text:
+                raise ValueError(f"RWY{runway_id} 跑道磁方位不能为空")
+            try:
+                overrides[runway_id] = validate_bearing_input(float(text), "跑道磁方位")
+            except ValueError as exc:
+                raise ValueError(f"RWY{runway_id} 跑道磁方位无效: {exc}") from exc
+        if overrides and self.magnetic_variation is None:
+            raise ValueError("请先在磁差设置中输入机场磁差，才能使用跑道磁方位")
+        return overrides
 
     def offset_magnetic_bearings(self) -> dict[str, float]:
         offsets: dict[str, float] = {}
@@ -319,7 +356,20 @@ class AipRunwayTable(QTableWidget):
 
     def _handle_item_changed(self, item: QTableWidgetItem) -> None:
         if item.column() == COL_RUNWAY_MAG:
-            if self._update_runway_true_display(item.row()):
+            row = item.row()
+            if self._runway_magnetic_text(row):
+                self._runway_bearing_modes[row] = "manual"
+                updated = self._update_runway_true_display(row)
+            else:
+                self._runway_bearing_modes[row] = "auto"
+                self.blockSignals(True)
+                try:
+                    self._restore_navigation_true_bearing(row)
+                    self._update_runway_magnetic_display(row)
+                finally:
+                    self.blockSignals(False)
+                updated = True
+            if updated:
                 self._update_der_coordinate_display(item.row())
             self._update_offset_display(item.row())
         elif item.column() in {COL_OFFSET_MAG, COL_CLEARWAY}:
@@ -339,6 +389,14 @@ class AipRunwayTable(QTableWidget):
             mag_item.setText("")
             return
         mag_item.setText(f"{self._runway_magnetic_bearing(float(true_item.text())):.3f}")
+
+    def _restore_navigation_true_bearing(self, row: int) -> None:
+        true_item = self.item(row, COL_RUNWAY_TRUE)
+        if true_item is not None and 0 <= row < len(self._nav_true_bearings):
+            true_item.setText(f"{self._nav_true_bearings[row]:.3f}")
+
+    def has_manual_bearing_overrides(self) -> bool:
+        return any(mode == "manual" for mode in self._runway_bearing_modes)
 
     def _update_runway_true_display(self, row: int) -> bool:
         true_item = self.item(row, COL_RUNWAY_TRUE)

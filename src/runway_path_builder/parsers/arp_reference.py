@@ -144,6 +144,8 @@ def parse_coordinate(value: str, axis: str, label: str) -> float:
 
 
 def _parse_dms(text: str, axis: str, label: str) -> float | None:
+    if text.startswith(("+", "-")) and re.search(r"[NSEW]", text):
+        raise ValueError(f"带方向字母的{label}不能使用正负号")
     compact = re.sub(r"[\s°º'\"′″:\-]+", "", text)
     degrees_pattern = r"\d{2}" if axis == "latitude" else r"\d{3}"
     hemispheres = "NS" if axis == "latitude" else "EW"

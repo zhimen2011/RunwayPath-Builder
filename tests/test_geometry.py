@@ -55,6 +55,11 @@ class GeometryTest(unittest.TestCase):
         self.assertAlmostEqual(projection.along_track_m, 1_000.0, delta=0.5)
         self.assertAlmostEqual(projection.cross_track_m, 100.0, delta=0.5)
 
+    def test_haversine_handles_exact_antipodes(self):
+        distance = haversine_m(0.0, 0.0, 0.0, 180.0)
+        self.assertTrue(math.isfinite(distance))
+        self.assertGreater(distance, 20_000_000.0)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-import json
+import os
 import shutil
 import uuid
 from dataclasses import asdict, dataclass
@@ -18,6 +18,11 @@ from runway_path_builder.parsers.nav_database import create_nav_parser
 from runway_path_builder.services.geometry import GeoPoint, haversine_m
 from runway_path_builder.services.runway_path_area import corrected_der_runway_for_context
 from runway_path_builder.storage.nav_database_store import default_data_dir
+from runway_path_builder.storage.atomic_json import (
+    atomic_write_json,
+    metadata_lock,
+    read_json_with_recovery,
+)
 from runway_path_builder.utils.validation import normalize_airport_icao, normalize_runway_id
 
 
@@ -88,17 +93,45 @@ class EosidRouteStore:
         self.root_dir = Path(root_dir) if root_dir is not None else default_data_dir()
         self.route_dir = self.root_dir / "eosid_routes"
         self.metadata_path = self.root_dir / "eosid_routes.json"
+        self._recovery_notices: list[str] = []
 
     def list_routes(self) -> list[StoredEosidRoute]:
+        with metadata_lock(self.metadata_path):
+            return self._list_routes_unlocked()
+
+    def _list_routes_unlocked(self) -> list[StoredEosidRoute]:
         payload = self._read_metadata()
         routes: list[StoredEosidRoute] = []
+        changed = False
         for item in payload.get("routes", []):
             if not isinstance(item, dict):
                 continue
             try:
-                routes.append(StoredEosidRoute(**item))
+                route = StoredEosidRoute(**item)
+                normalized_runway = normalize_runway_id(route.runway_id)
+                normalized_der = (
+                    normalize_runway_id(route.der_runway_id)
+                    if route.der_runway_id
+                    else None
+                )
+                if normalized_runway != route.runway_id or normalized_der != route.der_runway_id:
+                    route = StoredEosidRoute(
+                        **{
+                            **asdict(route),
+                            "runway_id": normalized_runway,
+                            "der_runway_id": normalized_der,
+                        }
+                    )
+                    changed = True
+                routes.append(route)
             except TypeError:
+                changed = True
                 continue
+            except ValueError:
+                changed = True
+                continue
+        if changed:
+            self._write_metadata(routes)
         return routes
 
     def routes_for_airport(self, airport_icao: str) -> list[StoredEosidRoute]:
@@ -141,17 +174,13 @@ class EosidRouteStore:
                 raise ValueError("EOSID KML 与 DER 对齐后不足两个不同轨迹点")
 
         route_id = uuid.uuid4().hex
-        self.route_dir.mkdir(parents=True, exist_ok=True)
-        target = self.route_dir / f"{source.stem}_{route_id[:8]}{source.suffix.lower() or '.kml'}"
-        shutil.copy2(source, target)
-
         imported = StoredEosidRoute(
             route_id=route_id,
             airport_icao=normalized_airport,
             runway_id=normalized_runway,
             der_runway_id=context.der_runway.runway_id,
             route_name=display_name,
-            internal_kml_path=str(target),
+            internal_kml_path="",
             source_path=str(source),
             imported_at=datetime.now(timezone.utc).isoformat(),
             points=_serialize_points(points),
@@ -162,14 +191,32 @@ class EosidRouteStore:
             left_boundary=_serialize_points(parsed.left_boundary or []) if parsed.left_boundary else None,
             right_boundary=_serialize_points(parsed.right_boundary or []) if parsed.right_boundary else None,
         )
-        routes = [route for route in self.list_routes() if route.route_id != route_id]
-        routes.append(imported)
-        self._write_metadata(routes)
-        return imported
+        with metadata_lock(self.metadata_path):
+            self.route_dir.mkdir(parents=True, exist_ok=True)
+            target = self.route_dir / f"{source.stem}_{route_id[:8]}{source.suffix.lower() or '.kml'}"
+            part = target.with_name(f".{target.name}.part")
+            try:
+                shutil.copy2(source, part)
+                os.replace(part, target)
+            finally:
+                part.unlink(missing_ok=True)
+            imported = StoredEosidRoute(**{**asdict(imported), "internal_kml_path": str(target)})
+            routes = [route for route in self._list_routes_unlocked() if route.route_id != route_id]
+            routes.append(imported)
+            try:
+                self._write_metadata(routes)
+            except Exception:
+                target.unlink(missing_ok=True)
+                raise
+            return imported
 
     def delete_route(self, route_id: str) -> bool:
         """Remove one stored route and its copied KML when possible."""
-        routes = self.list_routes()
+        with metadata_lock(self.metadata_path):
+            return self._delete_route_unlocked(route_id)
+
+    def _delete_route_unlocked(self, route_id: str) -> bool:
+        routes = self._list_routes_unlocked()
         remaining: list[StoredEosidRoute] = []
         removed: StoredEosidRoute | None = None
         for route in routes:
@@ -187,20 +234,21 @@ class EosidRouteStore:
         return True
 
     def _read_metadata(self) -> dict:
-        if not self.metadata_path.exists():
-            return {"routes": []}
-        try:
-            return json.loads(self.metadata_path.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError):
-            return {"routes": []}
+        payload, notice = read_json_with_recovery(self.metadata_path, {"routes": []})
+        if notice and notice not in self._recovery_notices:
+            self._recovery_notices.append(notice)
+        return payload
 
     def _write_metadata(self, routes: list[StoredEosidRoute]) -> None:
         self.root_dir.mkdir(parents=True, exist_ok=True)
         payload = {"routes": [asdict(route) for route in routes]}
-        self.metadata_path.write_text(
-            json.dumps(payload, ensure_ascii=False, indent=2),
-            encoding="utf-8",
-        )
+        atomic_write_json(self.metadata_path, payload)
+
+    def pop_recovery_notices(self) -> list[str]:
+        """Return and clear metadata recovery notifications for the UI."""
+        notices = list(self._recovery_notices)
+        self._recovery_notices.clear()
+        return notices
 
 
 def _connect_route_to_der(

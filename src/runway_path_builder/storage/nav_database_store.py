@@ -13,6 +13,11 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from runway_path_builder.parsers.nav_database import create_nav_parser
+from runway_path_builder.storage.atomic_json import (
+    atomic_write_json,
+    metadata_lock,
+    read_json_with_recovery,
+)
 
 
 STORE_ENV_VAR = "RUNWAY_PATH_BUILDER_DATA_DIR"
@@ -46,10 +51,15 @@ class NavDatabaseStore:
         self.root_dir = Path(root_dir) if root_dir is not None else default_data_dir()
         self.database_dir = self.root_dir / "nav_databases"
         self.metadata_path = self.root_dir / "nav_databases.json"
+        self._recovery_notices: list[str] = []
         if use_default_root:
             self._migrate_legacy_store_if_needed()
 
     def list_databases(self) -> list[ImportedNavDatabase]:
+        with metadata_lock(self.metadata_path):
+            return self._list_databases_unlocked()
+
+    def _list_databases_unlocked(self) -> list[ImportedNavDatabase]:
         payload = self._read_metadata()
         databases: list[ImportedNavDatabase] = []
         changed = False
@@ -77,42 +87,72 @@ class NavDatabaseStore:
         self,
         source_path: str | Path,
         display_name: str | None = None,
+        *,
+        progress_callback=None,
+        cancel_check=None,
     ) -> ImportedNavDatabase:
         source = Path(source_path).expanduser().resolve()
+        _check_cancel(cancel_check)
+        _report_progress(progress_callback, 5, "验证导航数据库")
         airport_count = _validate_nav_database(source)
+        _check_cancel(cancel_check)
 
-        existing = self._find_existing_database(source)
-        if existing is not None:
-            return self.set_active(existing.database_id)
+        with metadata_lock(self.metadata_path):
+            existing = self._find_existing_database(source)
+            if existing is not None:
+                active = self._set_active_unlocked(existing.database_id)
+                _report_progress(progress_callback, 100, "已激活现有导航数据库")
+                return active
 
-        self.database_dir.mkdir(parents=True, exist_ok=True)
-        database_id = uuid.uuid4().hex
-        suffix = source.suffix.lower()
-        target = self.database_dir / f"{source.stem}_{database_id[:8]}{suffix}"
-        shutil.copy2(source, target)
+            self.database_dir.mkdir(parents=True, exist_ok=True)
+            database_id = uuid.uuid4().hex
+            suffix = source.suffix.lower()
+            target = self.database_dir / f"{source.stem}_{database_id[:8]}{suffix}"
+            part = target.with_name(f".{target.name}.part")
+            try:
+                _copy_file_with_progress(
+                    source,
+                    part,
+                    progress_callback=progress_callback,
+                    cancel_check=cancel_check,
+                )
+                os.replace(part, target)
+            finally:
+                part.unlink(missing_ok=True)
 
-        imported = ImportedNavDatabase(
-            database_id=database_id,
-            display_name=display_name or source.name,
-            internal_path=str(target),
-            original_path=str(source),
-            imported_at=datetime.now(timezone.utc).isoformat(),
-            file_type=suffix.lstrip("."),
-            airport_count=airport_count,
-            active=True,
-        )
-        databases = [database for database in self.list_databases() if database.database_id != database_id]
-        databases = [
-            ImportedNavDatabase(**{**asdict(database), "active": False})
-            for database in databases
-        ]
-        databases.append(imported)
-        self._write_metadata(databases)
-        return imported
+            imported = ImportedNavDatabase(
+                database_id=database_id,
+                display_name=display_name or source.name,
+                internal_path=str(target),
+                original_path=str(source),
+                imported_at=datetime.now(timezone.utc).isoformat(),
+                file_type=suffix.lstrip("."),
+                airport_count=airport_count,
+                active=True,
+            )
+            databases = [
+                replace(database, active=False)
+                for database in self._list_databases_unlocked()
+                if database.database_id != database_id
+            ]
+            databases.append(imported)
+            try:
+                _check_cancel(cancel_check)
+                _report_progress(progress_callback, 95, "提交导航库元数据")
+                self._write_metadata(databases)
+            except Exception:
+                target.unlink(missing_ok=True)
+                raise
+            _report_progress(progress_callback, 100, "导航数据库导入完成")
+            return imported
 
     def delete_database(self, database_id: str) -> ImportedNavDatabase:
         """Remove one imported database record and its internal copy."""
-        databases = self.list_databases()
+        with metadata_lock(self.metadata_path):
+            return self._delete_database_unlocked(database_id)
+
+    def _delete_database_unlocked(self, database_id: str) -> ImportedNavDatabase:
+        databases = self._list_databases_unlocked()
         selected: ImportedNavDatabase | None = None
         remaining: list[ImportedNavDatabase] = []
         for database in databases:
@@ -135,7 +175,11 @@ class NavDatabaseStore:
         return selected
 
     def set_active(self, database_id: str) -> ImportedNavDatabase:
-        databases = self.list_databases()
+        with metadata_lock(self.metadata_path):
+            return self._set_active_unlocked(database_id)
+
+    def _set_active_unlocked(self, database_id: str) -> ImportedNavDatabase:
+        databases = self._list_databases_unlocked()
         selected: ImportedNavDatabase | None = None
         updated: list[ImportedNavDatabase] = []
         for database in databases:
@@ -153,7 +197,7 @@ class NavDatabaseStore:
 
     def _find_existing_database(self, source: Path) -> ImportedNavDatabase | None:
         suffix = source.suffix.lower().lstrip(".")
-        for database in self.list_databases():
+        for database in self._list_databases_unlocked():
             if database.file_type.lower() != suffix:
                 continue
             if not database.path.exists():
@@ -235,18 +279,21 @@ class NavDatabaseStore:
         return self.database_dir / f"{source_name.stem}_{uuid.uuid4().hex[:8]}{source_name.suffix}"
 
     def _read_metadata(self) -> dict:
-        if not self.metadata_path.exists():
-            return {"databases": []}
-        with self.metadata_path.open("r", encoding="utf-8") as file:
-            return json.load(file)
+        payload, notice = read_json_with_recovery(self.metadata_path, {"databases": []})
+        if notice and notice not in self._recovery_notices:
+            self._recovery_notices.append(notice)
+        return payload
 
     def _write_metadata(self, databases: list[ImportedNavDatabase]) -> None:
         self.root_dir.mkdir(parents=True, exist_ok=True)
         payload = {"databases": [asdict(database) for database in databases]}
-        self.metadata_path.write_text(
-            json.dumps(payload, ensure_ascii=False, indent=2),
-            encoding="utf-8",
-        )
+        atomic_write_json(self.metadata_path, payload)
+
+    def pop_recovery_notices(self) -> list[str]:
+        """Return and clear metadata recovery notifications for the UI."""
+        notices = list(self._recovery_notices)
+        self._recovery_notices.clear()
+        return notices
 
 
 def default_data_dir() -> Path:
@@ -299,3 +346,30 @@ def _same_file_content(left: Path, right: Path) -> bool:
         return filecmp.cmp(left, right, shallow=False)
     except OSError:
         return False
+
+
+def _copy_file_with_progress(source: Path, target: Path, *, progress_callback, cancel_check) -> None:
+    total = max(1, source.stat().st_size)
+    copied = 0
+    with source.open("rb") as reader, target.open("wb") as writer:
+        while True:
+            _check_cancel(cancel_check)
+            chunk = reader.read(1024 * 1024)
+            if not chunk:
+                break
+            writer.write(chunk)
+            copied += len(chunk)
+            _report_progress(progress_callback, 10 + int(80 * copied / total), "复制导航数据库")
+        writer.flush()
+        os.fsync(writer.fileno())
+    shutil.copystat(source, target)
+
+
+def _check_cancel(cancel_check) -> None:
+    if cancel_check is not None and cancel_check():
+        raise InterruptedError("操作已取消")
+
+
+def _report_progress(callback, value: int, text: str) -> None:
+    if callback is not None:
+        callback(max(0, min(100, int(value))), text)

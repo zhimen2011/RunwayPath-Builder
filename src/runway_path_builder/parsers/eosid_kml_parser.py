@@ -7,7 +7,14 @@ from dataclasses import dataclass
 from pathlib import Path
 from xml.etree import ElementTree
 
-from runway_path_builder.services.geometry import GeoPoint, haversine_m, validate_lat_lon
+from runway_path_builder.services.geometry import (
+    GeoPoint,
+    bearing_deg,
+    destination_point,
+    haversine_m,
+    project_point_to_track,
+    validate_lat_lon,
+)
 from runway_path_builder.utils.validation import require_existing_file
 
 
@@ -130,23 +137,84 @@ def _classify_boundary_lines(
 
     if left_matches or right_matches:
         if len(left_matches) != 1 or len(right_matches) != 1:
-            return None
-        left_boundary = left_matches[0]
-        right_boundary = right_matches[0]
-        center_candidates = [
-            line_string
-            for line_string in line_strings
-            if line_string is not left_boundary and line_string is not right_boundary
-        ]
-        if len(center_candidates) != 1:
-            return None
-        centerline = center_candidates[0] if center_candidates else None
+            labels = {
+                f"{line.name} {line.description}".strip().lower()
+                for line in line_strings
+            }
+            if len(labels) != 1:
+                return None
+            classified = _classify_boundary_lines_by_geometry(line_strings)
+            if classified is None:
+                return None
+            centerline, left_boundary, right_boundary = classified
+        else:
+            left_boundary = left_matches[0]
+            right_boundary = right_matches[0]
+            center_candidates = [
+                line_string
+                for line_string in line_strings
+                if line_string is not left_boundary and line_string is not right_boundary
+            ]
+            if len(center_candidates) != 1:
+                return None
+            centerline = center_candidates[0] if center_candidates else None
     else:
-        centerline, left_boundary, right_boundary = line_strings
+        classified = _classify_boundary_lines_by_geometry(line_strings)
+        if classified is None:
+            return None
+        centerline, left_boundary, right_boundary = classified
 
     if centerline is None or left_boundary is None or right_boundary is None:
         return None
     return centerline.points, left_boundary.points, right_boundary.points
+
+
+def _classify_boundary_lines_by_geometry(
+    line_strings: list[_KmlLineString],
+) -> tuple[_KmlLineString, _KmlLineString, _KmlLineString] | None:
+    """Identify center/left/right when Placemark labels are shared or absent."""
+    candidates: list[tuple[float, _KmlLineString, _KmlLineString, _KmlLineString]] = []
+    for center in line_strings:
+        others = [line for line in line_strings if line is not center]
+        first_cross = _mean_cross_track_m(center.points, others[0].points)
+        second_cross = _mean_cross_track_m(center.points, others[1].points)
+        if first_cross is None or second_cross is None or first_cross * second_cross >= 0.0:
+            continue
+        minimum_separation = min(abs(first_cross), abs(second_cross))
+        if minimum_separation <= DUPLICATE_POINT_TOLERANCE_M:
+            continue
+        balance = abs(abs(first_cross) - abs(second_cross)) / max(abs(first_cross), abs(second_cross))
+        left = others[0] if first_cross < 0.0 else others[1]
+        right = others[1] if first_cross < 0.0 else others[0]
+        candidates.append((balance, center, left, right))
+    if len(candidates) != 1:
+        return None
+    _, center, left, right = candidates[0]
+    return center, left, right
+
+
+def _mean_cross_track_m(centerline: list[GeoPoint], boundary: list[GeoPoint]) -> float | None:
+    if len(centerline) < 2 or not boundary:
+        return None
+    signed_distances: list[float] = []
+    for point in boundary:
+        best: tuple[float, float] | None = None
+        for start, end in zip(centerline, centerline[1:]):
+            segment_length = haversine_m(start.lat, start.lon, end.lat, end.lon)
+            if segment_length <= DUPLICATE_POINT_TOLERANCE_M:
+                continue
+            track = bearing_deg(start.lat, start.lon, end.lat, end.lon)
+            projection = project_point_to_track(start, track, point)
+            clamped = max(0.0, min(segment_length, projection.along_track_m))
+            nearest = destination_point(start.lat, start.lon, track, clamped)
+            ranking = haversine_m(point.lat, point.lon, nearest.lat, nearest.lon)
+            if best is None or ranking < best[0]:
+                best = (ranking, projection.cross_track_m)
+        if best is not None:
+            signed_distances.append(best[1])
+    if not signed_distances:
+        return None
+    return sum(signed_distances) / len(signed_distances)
 
 
 def _parse_coordinates(text: str) -> list[GeoPoint]:

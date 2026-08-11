@@ -74,11 +74,14 @@ def _write_details(sheet, issues: Sequence[CsvNavParseIssue]) -> None:
         "C": 12,
         "D": 70,
         "E": 100,
+        "F": 24,
+        "G": 16,
+        "H": 14,
     }
     for column, width in widths.items():
         sheet.column_dimensions[column].width = width
 
-    sheet.append(("序号", "表", "CSV 行号", "原因", "原始行"))
+    sheet.append(("序号", "表", "CSV 行号", "原因", "原始行", "错误代码", "机场", "跑道"))
     for index, issue in enumerate(issues, start=1):
         sheet.append(
             (
@@ -87,9 +90,12 @@ def _write_details(sheet, issues: Sequence[CsvNavParseIssue]) -> None:
                 issue.line_number,
                 issue.message,
                 ",".join(issue.row),
+                issue.error_code,
+                issue.airport_icao,
+                issue.runway_id,
             )
         )
-    _style_table(sheet, max_row=max(1, len(issues) + 1), max_column=5)
+    _style_table(sheet, max_row=max(1, len(issues) + 1), max_column=8)
 
 
 def _style_table(sheet, *, max_row: int, max_column: int) -> None:

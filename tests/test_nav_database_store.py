@@ -153,6 +153,46 @@ class NavDatabaseStoreTest(unittest.TestCase):
         self.assertEqual([candidate.airport_icao for candidate in candidates], ["ZAAA", "ZBBB"])
         self.assertLess(candidates[0].distance_m, candidates[1].distance_m)
 
+    def test_corrupt_metadata_restores_valid_backup_and_reports_notice(self):
+        store = NavDatabaseStore(self.store_dir)
+        imported = store.import_database(self.db_path)
+        store.set_active(imported.database_id)
+        self.assertTrue(store.metadata_path.with_name("nav_databases.json.bak").exists())
+        store.metadata_path.write_text("{broken", encoding="utf-8")
+
+        databases = store.list_databases()
+
+        self.assertEqual([item.database_id for item in databases], [imported.database_id])
+        self.assertTrue(store.pop_recovery_notices())
+
+    def test_corrupt_metadata_without_backup_is_quarantined(self):
+        store = NavDatabaseStore(self.store_dir)
+        store.root_dir.mkdir(parents=True, exist_ok=True)
+        store.metadata_path.write_text("not-json", encoding="utf-8")
+
+        self.assertEqual(store.list_databases(), [])
+        self.assertTrue(list(store.root_dir.glob("nav_databases.json.corrupt-*")))
+
+    def test_cancelled_import_leaves_no_database_or_metadata_commit(self):
+        store = NavDatabaseStore(self.store_dir)
+        cancelled = False
+
+        def progress(value, _text):
+            nonlocal cancelled
+            if value >= 10:
+                cancelled = True
+
+        with self.assertRaises(InterruptedError):
+            store.import_database(
+                self.db_path,
+                progress_callback=progress,
+                cancel_check=lambda: cancelled,
+            )
+
+        self.assertEqual(store.list_databases(), [])
+        self.assertFalse(list(store.database_dir.glob("*.sqlite")))
+        self.assertFalse(list(store.database_dir.glob("*.part")))
+
     def _create_nav_database(self, db_path: Path) -> None:
         conn = sqlite3.connect(db_path)
         conn.execute(

@@ -367,10 +367,19 @@ def _write_check_rows(sheet, checks, result, empty_message: str, fill: PatternFi
         "净空余量（m）",
         "垂直判定",
         "最终判定",
+        "导航数据库",
     ]
     sheet.append(headers)
     if not checks:
-        sheet.append(["", "", "", result.obstacle.latitude, result.obstacle.longitude, empty_message])
+        _append_named_row(
+            sheet,
+            headers,
+            {
+                "障碍物纬度（WGS84）": result.obstacle.latitude,
+                "障碍物经度（WGS84）": result.obstacle.longitude,
+                "最终判定": empty_message,
+            },
+        )
     for match in checks:
         check = match.check
         sheet.append(
@@ -395,6 +404,7 @@ def _write_check_rows(sheet, checks, result, empty_message: str, fill: PatternFi
                 _optional_round(check.vertical_clearance_m, 2),
                 check.vertical_status,
                 check.final_status,
+                getattr(match, "source_database_name", "") or "当前导航库",
             ]
         )
         for cell in sheet[sheet.max_row]:
@@ -426,10 +436,19 @@ def _write_ft_check_rows(sheet, checks, result, empty_message: str, fill: Patter
         "净空余量（ft）",
         "垂直判定",
         "最终判定",
+        "导航数据库",
     ]
     sheet.append(headers)
     if not checks:
-        sheet.append(["", "", "", result.obstacle.latitude, result.obstacle.longitude, empty_message])
+        _append_named_row(
+            sheet,
+            headers,
+            {
+                "障碍物纬度（WGS84）": result.obstacle.latitude,
+                "障碍物经度（WGS84）": result.obstacle.longitude,
+                "最终判定": empty_message,
+            },
+        )
     for match in checks:
         check = match.check
         sheet.append(
@@ -456,6 +475,7 @@ def _write_ft_check_rows(sheet, checks, result, empty_message: str, fill: Patter
                 _optional_round(check.vertical_clearance_ft, 2),
                 check.vertical_status,
                 check.final_status,
+                getattr(match, "source_database_name", "") or "当前导航库",
             ]
         )
         for cell in sheet[sheet.max_row]:
@@ -478,6 +498,9 @@ def _write_runway_polar_summary(sheet, result: ManualRunwayPolarFtBatchResult) -
     der_warning = _manual_ft_batch_der_warning_summary(result)
     if der_warning:
         rows.append(("DER提示", der_warning))
+    search_warnings = _manual_ft_batch_search_warning_summary(result)
+    if search_warnings:
+        rows.append(("检索告警", search_warnings))
     for row in rows:
         sheet.append(row)
     _style_sheet(sheet)
@@ -555,6 +578,7 @@ def _write_runway_polar_ft_rows(
         "净空余量（ft）",
         "垂直判定",
         "最终判定",
+        "导航数据库",
         "原因",
     ]
     sheet.append(headers)
@@ -596,6 +620,7 @@ def _write_runway_polar_ft_rows(
                     _optional_round(check.vertical_clearance_ft, 2),
                     check.vertical_status,
                     check.final_status,
+                    getattr(match, "source_database_name", "") or "当前导航库",
                     check.final_reason,
                 ]
             )
@@ -604,7 +629,7 @@ def _write_runway_polar_ft_rows(
             for cell in sheet[sheet.max_row]:
                 cell.fill = fill
     if not wrote_any:
-        sheet.append(["", "", "", "", "", "", "", "", "无记录"])
+        _append_named_row(sheet, headers, {"最终判定": "无记录"})
     _style_sheet(sheet)
 
 
@@ -624,6 +649,9 @@ def _write_reference_polar_summary(sheet, result: ManualReferencePolarFtBatchRes
     der_warning = _manual_ft_batch_der_warning_summary(result)
     if der_warning:
         rows.append(("DER提示", der_warning))
+    search_warnings = _manual_ft_batch_search_warning_summary(result)
+    if search_warnings:
+        rows.append(("检索告警", search_warnings))
     for row in rows:
         sheet.append(row)
     _style_sheet(sheet)
@@ -701,6 +729,7 @@ def _write_reference_polar_ft_rows(
         "净空余量（ft）",
         "垂直判定",
         "最终判定",
+        "导航数据库",
         "原因",
     ]
     sheet.append(headers)
@@ -744,6 +773,7 @@ def _write_reference_polar_ft_rows(
                     _optional_round(check.vertical_clearance_ft, 2),
                     check.vertical_status,
                     check.final_status,
+                    getattr(match, "source_database_name", "") or "当前导航库",
                     check.final_reason,
                 ]
             )
@@ -752,7 +782,7 @@ def _write_reference_polar_ft_rows(
             for cell in sheet[sheet.max_row]:
                 cell.fill = fill
     if not wrote_any:
-        sheet.append(["", "", "", "", "", "", "", "", "", "", "无记录"])
+        _append_named_row(sheet, headers, {"最终判定": "无记录"})
     _style_sheet(sheet)
 
 
@@ -828,7 +858,7 @@ def _manual_ft_obstacle_placemark(result: NearbyAirportManualFtSearchResult) -> 
     return "\n".join(
         [
             "    <Placemark>",
-            "      <name>障碍物手动筛选</name>",
+            f"      <name>{escape(result.obstacle.faa_case.asn if result.obstacle.faa_case else '障碍物手动筛选')}</name>",
             f"      <description>{escape(chr(10).join(lines))}</description>",
             f"      <styleUrl>#{_manual_ft_obstacle_style(result)}</styleUrl>",
             "      <Point>",
@@ -944,6 +974,11 @@ def _style_sheet(sheet) -> None:
         cell.font = Font(bold=True)
         cell.fill = HEADER_FILL
     sheet.freeze_panes = "A2"
+
+
+def _append_named_row(sheet, headers: list[str], values: dict[str, object]) -> None:
+    """Append a complete row using header names so empty states cannot drift."""
+    sheet.append([values.get(header, "") for header in headers])
     sheet.auto_filter.ref = sheet.dimensions
     for index, cells in enumerate(sheet.columns, start=1):
         width = max(
@@ -964,16 +999,52 @@ def _style_sheet(sheet) -> None:
 def _manual_ft_summary_rows(result: NearbyAirportManualFtSearchResult) -> list[tuple[str, str]]:
     rows = [
         ("项目", "数值"),
+        *_manual_ft_faa_summary_rows(result),
         ("障碍物所在的机场", _manual_ft_airports_summary(result)),
         ("命中跑道及跑道末端高度", _manual_ft_runway_end_summary(result)),
         ("障碍物相对跑道末端高差", _manual_ft_height_difference_summary(result)),
         ("障碍物距跑道末端距离", _manual_ft_distance_summary(result)),
+        ("导航数据库来源", " / ".join(result.searched_database_names) or "当前导航库"),
         ("重要提示", MANUAL_FT_REVIEW_NOTE),
     ]
+    if result.database_warnings:
+        rows.append(("导航库检索告警", "；".join(result.database_warnings)))
+    if result.eosid_warnings:
+        rows.append(("EOSID 告警", "；".join(str(warning) for warning in result.eosid_warnings)))
     der_warning = _manual_ft_der_warning_summary(result)
     if der_warning:
         rows.append(("DER提示", der_warning))
     return rows
+
+
+def _manual_ft_faa_summary_rows(result: NearbyAirportManualFtSearchResult) -> list[tuple[str, str]]:
+    record = result.obstacle.faa_case
+    if record is None:
+        return []
+    structure = " / ".join(value for value in (record.structure_type, record.structure_description) if value) or "未提供"
+    nearest = " / ".join(value for value in (record.locator_id, record.nearest_airport_name) if value) or "未提供"
+    used_height = f"{result.obstacle.elevation_ft:.2f} ft AMSL"
+    if record.calculation_height_ft is not None and abs(result.obstacle.elevation_ft - record.calculation_height_ft) > 1e-9:
+        used_height += "（人工覆盖 FAA 默认总高）"
+    return [
+        ("输入来源", "FAA OE/AAA 公开 ASN 查询"),
+        ("FAA ASN", record.asn),
+        ("FAA 状态", record.status_code or "未提供"),
+        ("FAA 结构", structure),
+        ("FAA 坐标", f"{record.latitude:.8f}, {record.longitude:.8f}；精度 {record.lat_long_accuracy or '未提供'}"),
+        ("FAA 总高", _faa_total_height_summary(record)),
+        ("实际采用障碍物总高", used_height),
+        ("FAA 最近机场", nearest),
+        ("FAA 查询时间(UTC)", record.queried_at_utc),
+        ("FAA 数据接口", record.source_url),
+    ]
+
+
+def _faa_total_height_summary(record) -> str:
+    selected = "未提供" if record.calculation_height_ft is None else f"{record.calculation_height_ft:.2f} ft AMSL"
+    proposed = "未提供" if record.overall_height_proposed_ft is None else f"{record.overall_height_proposed_ft:.2f} ft AMSL"
+    determined = "未提供" if record.overall_height_determined_ft is None else f"{record.overall_height_determined_ft:.2f} ft AMSL"
+    return f"采用 {selected}（{record.calculation_height_source}）；申报 {proposed}；确认 {determined}"
 
 
 def _manual_ft_summary_lines(result: NearbyAirportManualFtSearchResult) -> list[str]:
@@ -1053,12 +1124,21 @@ def _manual_ft_batch_der_warning_summary(result) -> str:
     return "\n".join(warnings)
 
 
+def _manual_ft_batch_search_warning_summary(result) -> str:
+    warnings: list[str] = []
+    for point_result in result.point_results:
+        search = point_result.search_result
+        warnings.extend(getattr(search, "database_warnings", ()))
+        warnings.extend(str(warning) for warning in getattr(search, "eosid_warnings", ()))
+    return "\n".join(_unique_in_order(warnings))
+
+
 def _manual_ft_match_label(match) -> str:
     return f"{match.airport_icao} RWY{match.check.runway_id}"
 
 
 def _manual_runway_end_label(check) -> str:
-    return "跑道末端" if check.der_runway_id else ""
+    return f"RWY{check.der_runway_id}" if check.der_runway_id else ""
 
 
 def _runway_polar_point_name(point) -> str:

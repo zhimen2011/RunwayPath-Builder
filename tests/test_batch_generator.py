@@ -85,7 +85,7 @@ class BatchGeneratorTest(unittest.TestCase):
 
         self.assertEqual(result.airport_icao, "ZABC")
         self.assertEqual(result.output_dir, self.output_dir / "ZABC")
-        self.assertEqual([item.runway_id for item in result.generated], ["9", "27"])
+        self.assertEqual([item.runway_id for item in result.generated], ["09", "27"])
         self.assertEqual([item.runway_id for item in result.skipped], ["18"])
         self.assertTrue(all(item.output_path and item.output_path.parent == result.output_dir for item in result.generated))
         self.assertTrue(all(item.output_path and item.output_path.exists() for item in result.generated))
@@ -108,7 +108,7 @@ class BatchGeneratorTest(unittest.TestCase):
 
         combined_text = result.combined_output_path.read_text(encoding="utf-8")
 
-        self.assertIn("<Folder><name>RWY 9</name>", combined_text)
+        self.assertIn("<Folder><name>RWY 09</name>", combined_text)
         self.assertIn("<Folder><name>RWY 27</name>", combined_text)
         self.assertNotIn("<Folder><name>RWY 18</name>", combined_text)
 
@@ -134,7 +134,7 @@ class BatchGeneratorTest(unittest.TestCase):
             PathAreaParameters(length_m=1_000.0, step_m=500.0),
         )
 
-        self.assertEqual([item.runway_id for item in result.generated], ["9", "27"])
+        self.assertEqual([item.runway_id for item in result.generated], ["09", "27"])
         self.assertTrue(result.combined_output_path and result.combined_output_path.exists())
 
     def test_generates_offset_departure_area_for_configured_runway(self):
@@ -146,7 +146,7 @@ class BatchGeneratorTest(unittest.TestCase):
             offset_magnetic_bearings={"9": 100.0},
         )
 
-        runway_9 = next(item for item in result.generated if item.runway_id == "9")
+        runway_9 = next(item for item in result.generated if item.runway_id == "09")
         runway_27 = next(item for item in result.generated if item.runway_id == "27")
 
         self.assertTrue(runway_9.area.uses_offset_bearing)
@@ -164,7 +164,7 @@ class BatchGeneratorTest(unittest.TestCase):
             clearway_lengths_m={"9": 300.0},
         )
 
-        runway_9 = next(item for item in result.generated if item.runway_id == "9")
+        runway_9 = next(item for item in result.generated if item.runway_id == "09")
         runway_27 = next(item for item in result.generated if item.runway_id == "27")
 
         self.assertAlmostEqual(runway_9.area.clearway_length_m, 300.0)
@@ -182,11 +182,11 @@ class BatchGeneratorTest(unittest.TestCase):
             include_combined=True,
         )
 
-        self.assertEqual([item.runway_id for item in result.generated], ["9"])
+        self.assertEqual([item.runway_id for item in result.generated], ["09"])
         self.assertIsNone(result.generated[0].output_path)
         self.assertTrue(result.combined_output_path and result.combined_output_path.exists())
         combined_text = result.combined_output_path.read_text(encoding="utf-8")
-        self.assertIn("<Folder><name>RWY 9</name>", combined_text)
+        self.assertIn("<Folder><name>RWY 09</name>", combined_text)
         self.assertNotIn("<Folder><name>RWY 27</name>", combined_text)
 
     def test_generates_selected_single_runway_kml(self):

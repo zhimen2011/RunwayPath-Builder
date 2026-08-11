@@ -50,7 +50,7 @@ class EosidRouteStoreTest(unittest.TestCase):
         self.assertTrue(imported.path.exists())
         self.assertNotEqual(imported.path, self.kml_path)
         self.assertEqual(imported.airport_icao, "ZABC")
-        self.assertEqual(imported.runway_id, "9")
+        self.assertEqual(imported.runway_id, "09")
         self.assertEqual(imported.der_runway_id, "27")
         self.assertEqual(imported.der_connection_mode, "prepended_der")
         self.assertAlmostEqual(imported.geo_points[0].lat, 0.0)
