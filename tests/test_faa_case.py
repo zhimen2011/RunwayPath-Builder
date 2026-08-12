@@ -13,6 +13,7 @@ from runway_path_builder.exporters.nearby_obstacle_search_exporter import (
 )
 from runway_path_builder.parsers.faa_case import (
     faa_case_url,
+    format_faa_dms,
     normalize_faa_asn,
     parse_faa_case_xml,
 )
@@ -49,6 +50,26 @@ class FaaCaseTests(unittest.TestCase):
         self.assertEqual(record.agl_structure_height_ft, 70.0)
         self.assertEqual(record.calculation_height_ft, 2282.0)
         self.assertIn("amslOverallHeightProposed", record.calculation_height_source)
+        self.assertEqual(record.api_coordinate, "36.07014853, -115.17350706")
+        self.assertEqual(record.website_coordinate, "36°04′12.53″N 115°10′24.63″W")
+
+    def test_rejects_multiple_case_records_without_selecting_one(self):
+        payload = SAMPLE_XML.replace(b"</caseData>", SAMPLE_XML.split(b"<caseData>", 1)[1])
+        with self.assertRaisesRegex(ValueError, "返回 2 条记录.*停止处理"):
+            parse_faa_case_xml(payload, "2026-AWP-13311-OE")
+
+    def test_rejects_duplicate_obstacle_fields_without_overwriting(self):
+        payload = SAMPLE_XML.replace(
+            b"<latitude>36.07014853</latitude>",
+            b"<latitude>36.07014853</latitude><latitude>36.07014854</latitude>",
+        )
+        with self.assertRaisesRegex(ValueError, "重复障碍物关键字段.*latitude"):
+            parse_faa_case_xml(payload, "2026-AWP-13311-OE")
+
+    def test_faa_dms_rounds_and_carries_seconds(self):
+        self.assertEqual(format_faa_dms(36.07014853, "latitude"), "36°04′12.53″N")
+        self.assertEqual(format_faa_dms(-115.17350706, "longitude"), "115°10′24.63″W")
+        self.assertEqual(format_faa_dms(12 + 59 / 60 + 59.999 / 3600, "latitude"), "13°00′00.00″N")
 
     def test_prefers_determined_total_height(self):
         payload = SAMPLE_XML.replace(
@@ -100,6 +121,8 @@ class FaaCaseTests(unittest.TestCase):
             finally:
                 workbook.close()
         self.assertEqual(summary["FAA ASN"], "2026-AWP-13311-OE")
+        self.assertEqual(summary["FAA 官网式坐标"], "36°04′12.53″N 115°10′24.63″W")
+        self.assertIn("36.07014853, -115.17350706", summary["FAA API 原始坐标"])
         self.assertIn("2282.00 ft AMSL", summary["FAA 总高"])
         self.assertIn("2282.00 ft AMSL", summary["实际采用障碍物总高"])
 

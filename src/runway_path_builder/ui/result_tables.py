@@ -284,7 +284,11 @@ class ObstacleResultTable(QTableWidget):
         self._set_headers(MANUAL_FT_SELECTION_COLUMNS)
         self.setRowCount(0)
         display_name = result.point.faa_case.asn if result.point.faa_case is not None else "手工坐标"
-        coordinate_text = _format_compact_dms_coordinate(result.point.latitude, result.point.longitude)
+        coordinate_text = (
+            result.point.faa_case.website_coordinate
+            if result.point.faa_case is not None
+            else _format_compact_dms_coordinate(result.point.latitude, result.point.longitude)
+        )
         for match_index, match in enumerate(result.matches):
             check = match.check
             self._append_result_row(
@@ -446,7 +450,11 @@ class ObstacleResultTable(QTableWidget):
         self._set_headers(MANUAL_FT_SELECTION_COLUMNS)
         self.setRowCount(0)
         display_name = result.obstacle.faa_case.asn if result.obstacle.faa_case is not None else "手工坐标"
-        coordinate_text = _format_compact_dms_coordinate(result.obstacle.latitude, result.obstacle.longitude)
+        coordinate_text = (
+            result.obstacle.faa_case.website_coordinate
+            if result.obstacle.faa_case is not None
+            else _format_compact_dms_coordinate(result.obstacle.latitude, result.obstacle.longitude)
+        )
         for match_index, match in enumerate(result.matches):
             check = match.check
             self._append_result_row(

@@ -26,6 +26,8 @@ class FaaCaseRecord:
     status_code: str
     latitude: float
     longitude: float
+    raw_latitude: str
+    raw_longitude: str
     overall_height_proposed_ft: float | None
     overall_height_determined_ft: float | None
     site_elevation_proposed_ft: float | None
@@ -60,6 +62,16 @@ class FaaCaseRecord:
     @property
     def source_url(self) -> str:
         return faa_case_url(self.asn)
+
+    @property
+    def website_coordinate(self) -> str:
+        """Return the FAA website-style DMS rendering of the API coordinate."""
+        return f"{format_faa_dms(self.latitude, 'latitude')} {format_faa_dms(self.longitude, 'longitude')}"
+
+    @property
+    def api_coordinate(self) -> str:
+        """Return the unmodified decimal-degree text delivered by FAA."""
+        return f"{self.raw_latitude}, {self.raw_longitude}"
 
 
 def normalize_faa_asn(value: str) -> str:
@@ -99,14 +111,21 @@ def parse_faa_case_xml(payload: bytes | str, requested_asn: str) -> FaaCaseRecor
     except ElementTree.ParseError as exc:
         raise ValueError("FAA 返回的数据不是有效 XML") from exc
 
-    case_element = next((element for element in root.iter() if _local_name(element.tag) in {"OECase", "NRACase"}), None)
-    if case_element is None:
+    case_elements = [element for element in root.iter() if _local_name(element.tag) in {"OECase", "NRACase"}]
+    if not case_elements:
         raise ValueError(f"FAA 未找到 ASN {asn} 对应的记录")
+    if len(case_elements) != 1:
+        raise ValueError(
+            f"FAA ASN {asn} 返回 {len(case_elements)} 条记录，软件已停止处理；请到 FAA 官网核实后再查询"
+        )
+    case_element = case_elements[0]
 
-    values = {_local_name(element.tag): (element.text or "").strip() for element in case_element}
+    values = _case_values(case_element)
     returned_asn = normalize_faa_asn(values.get("asn", asn))
     if returned_asn != asn:
         raise ValueError("FAA 返回记录的 ASN 与请求不一致")
+    raw_latitude = values.get("latitude", "")
+    raw_longitude = values.get("longitude", "")
     latitude = _required_number(values, "latitude", "FAA 纬度")
     longitude = _required_number(values, "longitude", "FAA 经度")
     validate_lat_lon(latitude, longitude)
@@ -117,6 +136,8 @@ def parse_faa_case_xml(payload: bytes | str, requested_asn: str) -> FaaCaseRecor
         status_code=values.get("statusCode", ""),
         latitude=latitude,
         longitude=longitude,
+        raw_latitude=raw_latitude,
+        raw_longitude=raw_longitude,
         overall_height_proposed_ft=_optional_number(values, "amslOverallHeightProposed"),
         overall_height_determined_ft=_optional_number(values, "amslOverallHeightDet"),
         site_elevation_proposed_ft=_optional_number(values, "siteElevationProposed"),
@@ -137,6 +158,49 @@ def parse_faa_case_xml(payload: bytes | str, requested_asn: str) -> FaaCaseRecor
 
 def _local_name(tag: str) -> str:
     return tag.rsplit("}", 1)[-1]
+
+
+_SINGLE_VALUE_CASE_FIELDS = {
+    "asn", "latitude", "longitude", "structureType", "structureDescription",
+    "amslOverallHeightProposed", "amslOverallHeightDet", "siteElevationProposed",
+    "aglStructureHeight", "aglStructureHeightDet",
+}
+
+
+def _case_values(case_element: ElementTree.Element) -> dict[str, str]:
+    """Read a case without silently overwriting duplicate obstacle fields."""
+    values: dict[str, str] = {}
+    repeated: set[str] = set()
+    for element in case_element:
+        key = _local_name(element.tag)
+        value = (element.text or "").strip()
+        if key in _SINGLE_VALUE_CASE_FIELDS and key in values:
+            repeated.add(key)
+        values[key] = value
+    if repeated:
+        fields = "、".join(sorted(repeated))
+        raise ValueError(
+            f"FAA 返回记录含重复障碍物关键字段（{fields}），软件已停止处理；请到 FAA 官网核实"
+        )
+    return values
+
+
+def format_faa_dms(value: float, axis: str) -> str:
+    """Format decimal degrees as FAA website-style DMS with centisecond precision."""
+    if axis == "latitude":
+        hemisphere = "N" if value >= 0.0 else "S"
+        width, maximum = 2, 90
+    elif axis == "longitude":
+        hemisphere = "E" if value >= 0.0 else "W"
+        width, maximum = 3, 180
+    else:
+        raise ValueError(f"未知坐标轴：{axis}")
+    total_centiseconds = int(round(abs(float(value)) * 3600.0 * 100))
+    total_centiseconds = min(total_centiseconds, maximum * 3600 * 100)
+    degrees, remainder = divmod(total_centiseconds, 3600 * 100)
+    minutes, centiseconds = divmod(remainder, 60 * 100)
+    seconds = centiseconds / 100.0
+    return f"{degrees:0{width}d}°{minutes:02d}′{seconds:05.2f}″{hemisphere}"
 
 
 def _required_number(values: dict[str, str], key: str, label: str) -> float:

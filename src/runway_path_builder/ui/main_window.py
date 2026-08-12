@@ -2038,7 +2038,7 @@ class MainWindow(QMainWindow):
         self.manual_faa_case = record
         self._apply_manual_faa_case(record)
         self._log(
-            f"已查询 FAA ASN {record.asn}：WGS84 {record.latitude:.8f}, {record.longitude:.8f}；"
+            f"已查询 FAA ASN {record.asn}：{record.website_coordinate}；API 原始坐标 {record.api_coordinate}；"
             f"{record.calculation_height_source}"
         )
         self.statusBar().showMessage("FAA 查询完成，请点击“初筛保护区”")
@@ -2074,7 +2074,8 @@ class MainWindow(QMainWindow):
         self.manual_faa_summary_label.setText(
             f"ASN: {record.asn}；状态: {record.status_code or '未提供'}\n"
             f"结构: {structure}\n"
-            f"坐标: {record.latitude:.8f}, {record.longitude:.8f}（FAA 精度 {record.lat_long_accuracy or '未提供'}）\n"
+            f"FAA 官网式坐标: {record.website_coordinate}\n"
+            f"FAA API 原始坐标: {record.api_coordinate}（精度 {record.lat_long_accuracy or '未提供'}）\n"
             f"总高(AMSL): {height_text}\n"
             f"地面高程: {_format_optional_ft(record.site_elevation_proposed_ft)}；"
             f"AGL: {_format_optional_ft(_faa_agl_height(record))}；"
