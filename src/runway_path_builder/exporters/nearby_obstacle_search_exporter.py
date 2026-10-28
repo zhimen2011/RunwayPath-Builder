@@ -44,6 +44,7 @@ def export_nearby_obstacle_search_xlsx(
     _write_summary(summary_sheet, result)
     _write_matches(matches_sheet, result)
     _write_manual_reviews(reviews_sheet, result)
+    _write_search_diagnostics(workbook, result)
     workbook.save(output)
     workbook.close()
     return output
@@ -116,6 +117,7 @@ def export_manual_ft_obstacle_search_xlsx(
     _write_ft_summary(summary_sheet, result)
     _write_ft_check_rows(matches_sheet, result.matches, result, "未找到航径区命中", MATCH_FILL)
     _write_ft_check_rows(reviews_sheet, result.manual_reviews, result, "无须人工复核", REVIEW_FILL)
+    _write_search_diagnostics(workbook, result)
     workbook.save(output)
     workbook.close()
     return output
@@ -179,6 +181,7 @@ def export_manual_runway_polar_ft_obstacle_search_xlsx(
     _write_runway_polar_points(points_sheet, result)
     _write_runway_polar_ft_rows(matches_sheet, result, include_reviews=False)
     _write_runway_polar_ft_rows(reviews_sheet, result, include_reviews=True)
+    _write_search_diagnostics(workbook, result)
     workbook.save(output)
     workbook.close()
     return output
@@ -244,6 +247,7 @@ def export_manual_reference_polar_ft_obstacle_search_xlsx(
     _write_reference_polar_points(points_sheet, result)
     _write_reference_polar_ft_rows(matches_sheet, result, include_reviews=False)
     _write_reference_polar_ft_rows(reviews_sheet, result, include_reviews=True)
+    _write_search_diagnostics(workbook, result)
     workbook.save(output)
     workbook.close()
     return output
@@ -303,7 +307,8 @@ def _write_summary(sheet, result: NearbyAirportObstacleSearchResult) -> None:
         ("候选机场数", len(result.candidate_airport_icaos)),
         ("命中航径区数", len(result.matches)),
         ("需人工复核航径区数", len(result.manual_reviews)),
-        ("定位结论", "已找到航径区命中" if result.has_matches else "未找到航径区命中"),
+        ("定位结论", result.search_status),
+        *((("未完成校核", "；".join(result.search_warnings)),) if not result.search_complete else ()),
     ]
     for row in rows:
         sheet.append(row)
@@ -377,7 +382,7 @@ def _write_check_rows(sheet, checks, result, empty_message: str, fill: PatternFi
             {
                 "障碍物纬度（WGS84）": result.obstacle.latitude,
                 "障碍物经度（WGS84）": result.obstacle.longitude,
-                "最终判定": empty_message,
+                "最终判定": empty_message if result.search_complete else result.search_status,
             },
         )
     for match in checks:
@@ -446,7 +451,7 @@ def _write_ft_check_rows(sheet, checks, result, empty_message: str, fill: Patter
             {
                 "障碍物纬度（WGS84）": result.obstacle.latitude,
                 "障碍物经度（WGS84）": result.obstacle.longitude,
-                "最终判定": empty_message,
+                "最终判定": empty_message if result.search_complete else result.search_status,
             },
         )
     for match in checks:
@@ -794,7 +799,8 @@ def _manual_obstacle_placemark(result: NearbyAirportObstacleSearchResult) -> str
         f"海拔高度: {obstacle.record.elevation_m:.2f} m",
         f"候选机场数: {len(result.candidate_airport_icaos)}",
         f"需人工复核航径区数: {len(result.manual_reviews)}",
-        "定位结论: 已找到航径区命中" if result.has_matches else "定位结论: 未找到航径区命中",
+        f"定位结论: {result.search_status}",
+        *result.search_warnings,
     ]
     for match in result.matches:
         check = match.check
@@ -835,7 +841,7 @@ def _manual_obstacle_placemark(result: NearbyAirportObstacleSearchResult) -> str
 def _manual_ft_obstacle_placemark(result: NearbyAirportManualFtSearchResult) -> str:
     obstacle = result.obstacle
     lines = _manual_ft_summary_lines(result)
-    lines.append("定位结论: 已找到航径区命中" if result.has_matches else "定位结论: 未找到航径区命中")
+    lines.append(f"定位结论: {result.search_status}")
     for match in result.matches:
         check = match.check
         lines.append(
@@ -884,7 +890,8 @@ def _manual_runway_polar_ft_placemark(point_result) -> str:
         f"换算真方位: {point.true_bearing_deg:.3f} deg",
         f"WGS84: {point.latitude:.8f}, {point.longitude:.8f}",
         f"障碍物海拔高度: {obstacle.elevation_ft:.2f} ft",
-        "定位结论: 已找到航径区命中" if result.has_matches else "定位结论: 未找到航径区命中",
+        f"定位结论: {result.search_status}",
+        *result.search_warnings,
     ]
     for match in result.matches:
         check = match.check
@@ -934,7 +941,8 @@ def _manual_reference_polar_ft_placemark(point_result) -> str:
         f"换算真方位: {point.true_bearing_deg:.3f} deg",
         f"WGS84: {point.latitude:.8f}, {point.longitude:.8f}",
         f"障碍物海拔高度: {obstacle.elevation_ft:.2f} ft",
-        "定位结论: 已找到航径区命中" if result.has_matches else "定位结论: 未找到航径区命中",
+        f"定位结论: {result.search_status}",
+        *result.search_warnings,
     ]
     for match in result.matches:
         check = match.check
@@ -1011,6 +1019,10 @@ def _manual_ft_summary_rows(result: NearbyAirportManualFtSearchResult) -> list[t
         rows.append(("导航库检索告警", "；".join(result.database_warnings)))
     if result.eosid_warnings:
         rows.append(("EOSID 告警", "；".join(str(warning) for warning in result.eosid_warnings)))
+    if result.runway_issues:
+        rows.append(("未完成校核", "；".join(str(issue) for issue in result.runway_issues)))
+    if not result.search_complete:
+        rows.append(("检索完整性", result.search_status))
     der_warning = _manual_ft_der_warning_summary(result)
     if der_warning:
         rows.append(("DER提示", der_warning))
@@ -1059,14 +1071,14 @@ def _manual_ft_all_hits(result: NearbyAirportManualFtSearchResult):
 def _manual_ft_airports_summary(result: NearbyAirportManualFtSearchResult) -> str:
     hits = _manual_ft_all_hits(result)
     if not hits:
-        return "未找到航径区命中"
+        return "未找到航径区命中" if result.search_complete else result.search_status
     return "\n".join(_unique_in_order(match.airport_icao for match in hits))
 
 
 def _manual_ft_runway_end_summary(result: NearbyAirportManualFtSearchResult) -> str:
     hits = _manual_ft_all_hits(result)
     if not hits:
-        return "未找到航径区命中"
+        return "未找到航径区命中" if result.search_complete else result.search_status
     return "\n".join(
         f"{_manual_ft_match_label(match)} 跑道末端: "
         f"{_format_optional_feet(match.check.der_elevation_ft)}"
@@ -1077,7 +1089,7 @@ def _manual_ft_runway_end_summary(result: NearbyAirportManualFtSearchResult) -> 
 def _manual_ft_height_difference_summary(result: NearbyAirportManualFtSearchResult) -> str:
     hits = _manual_ft_all_hits(result)
     if not hits:
-        return "未找到航径区命中"
+        return "未找到航径区命中" if result.search_complete else result.search_status
     return "\n".join(
         f"{_manual_ft_match_label(match)}: {_format_optional_feet(match.check.height_difference_ft)}"
         for match in hits
@@ -1087,7 +1099,7 @@ def _manual_ft_height_difference_summary(result: NearbyAirportManualFtSearchResu
 def _manual_ft_distance_summary(result: NearbyAirportManualFtSearchResult) -> str:
     hits = _manual_ft_all_hits(result)
     if not hits:
-        return "未找到航径区命中"
+        return "未找到航径区命中" if result.search_complete else result.search_status
     return "\n".join(
         f"{_manual_ft_match_label(match)}: {match.check.along_track_m:.2f} m"
         for match in hits
@@ -1129,9 +1141,23 @@ def _manual_ft_batch_search_warning_summary(result) -> str:
     warnings: list[str] = []
     for point_result in result.point_results:
         search = point_result.search_result
-        warnings.extend(getattr(search, "database_warnings", ()))
-        warnings.extend(str(warning) for warning in getattr(search, "eosid_warnings", ()))
+        warnings.extend(f"{point_result.source_point.label}：{warning}" for warning in search.search_warnings)
     return "\n".join(_unique_in_order(warnings))
+
+
+def _write_search_diagnostics(workbook, result) -> None:
+    searches = (
+        [(item.source_point.label, item.search_result) for item in result.point_results]
+        if hasattr(result, "point_results") else [("", result)]
+    )
+    if all(search.search_complete for _, search in searches):
+        return
+    sheet = workbook.create_sheet("未完成校核")
+    sheet.append(["点位", "检索完整性", "原因"])
+    for label, search in searches:
+        for warning in search.search_warnings:
+            sheet.append([label, search.search_status, warning])
+    _style_sheet(sheet)
 
 
 def _manual_ft_match_label(match) -> str:
@@ -1183,7 +1209,7 @@ def _format_height_difference(check) -> str:
 def _manual_obstacle_style(result: NearbyAirportObstacleSearchResult) -> str:
     if result.has_matches:
         return "manualObstacleIntrusion"
-    if result.has_manual_reviews:
+    if result.has_manual_reviews or not result.search_complete:
         return "manualObstacleReview"
     return "manualObstacleOutside"
 
@@ -1191,6 +1217,6 @@ def _manual_obstacle_style(result: NearbyAirportObstacleSearchResult) -> str:
 def _manual_ft_obstacle_style(result: NearbyAirportManualFtSearchResult) -> str:
     if result.has_matches:
         return "manualObstacleIntrusion"
-    if result.has_manual_reviews:
+    if result.has_manual_reviews or not result.search_complete:
         return "manualObstacleReview"
     return "manualObstacleOutside"

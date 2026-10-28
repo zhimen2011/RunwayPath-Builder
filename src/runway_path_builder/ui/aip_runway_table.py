@@ -4,10 +4,11 @@ from __future__ import annotations
 
 import math
 
-from PySide6.QtCore import Qt
+from PySide6.QtCore import QSignalBlocker, Qt, Signal
 from PySide6.QtGui import QBrush, QColor
 from PySide6.QtWidgets import (
     QAbstractItemView,
+    QCheckBox,
     QComboBox,
     QHeaderView,
     QTableWidget,
@@ -71,11 +72,14 @@ AVAILABLE_STATUS = "可分析"
 class AipRunwayTable(QTableWidget):
     """Editable AIP obstacle runway table with per-runway scenario settings."""
 
+    inputs_changed = Signal()
+
     def __init__(self) -> None:
         super().__init__(0, len(AIP_RUNWAY_COLUMNS))
         self.magnetic_variation: float | None = None
         self._der_metadata: list[tuple[float, float, float | None]] = []
         self._nav_true_bearings: list[float] = []
+        self._source_magnetic_bearings: list[float | None] = []
         self._runway_bearing_modes: list[str] = []
         self._setup()
 
@@ -101,29 +105,30 @@ class AipRunwayTable(QTableWidget):
 
     def reset_rows(self, magnetic_variation: float | None = None) -> None:
         self.magnetic_variation = magnetic_variation
-        self.blockSignals(True)
+        blocker = QSignalBlocker(self)
         try:
             self.setRowCount(0)
             self._der_metadata.clear()
             self._nav_true_bearings.clear()
+            self._source_magnetic_bearings.clear()
             self._runway_bearing_modes.clear()
         finally:
-            self.blockSignals(False)
+            blocker.unblock()
 
     def set_magnetic_variation(self, magnetic_variation: float | None) -> None:
         self.magnetic_variation = magnetic_variation
-        self.blockSignals(True)
+        blocker = QSignalBlocker(self)
         try:
             for row in range(self.rowCount()):
                 if self._runway_bearing_modes[row] == "manual" and self._runway_magnetic_text(row):
                     self._update_runway_true_display(row)
                 else:
-                    self._restore_navigation_true_bearing(row)
+                    self._restore_automatic_true_bearing(row)
                     self._update_runway_magnetic_display(row)
                 self._update_der_coordinate_display(row)
                 self._update_offset_display(row)
         finally:
-            self.blockSignals(False)
+            blocker.unblock()
 
     def append_runway_row(
         self,
@@ -138,85 +143,96 @@ class AipRunwayTable(QTableWidget):
         der_threshold_lat: float | None = None,
         der_threshold_lon: float | None = None,
         der_threshold_displacement_m: float | None = None,
+        source_magnetic_bearing: float | None = None,
     ) -> None:
-        row = self.rowCount()
-        self.insertRow(row)
-        self._der_metadata.append(
-            (
-                start_lat if der_threshold_lat is None else der_threshold_lat,
-                start_lon if der_threshold_lon is None else der_threshold_lon,
-                der_threshold_displacement_m,
-            )
-        )
-        self._nav_true_bearings.append(float(runway_true_bearing))
-        self._runway_bearing_modes.append("auto")
-        is_available = status == AVAILABLE_STATUS
-        runway_magnetic_bearing = self._runway_magnetic_bearing(runway_true_bearing)
-        der_elevation_value, der_elevation_unit = self._default_der_elevation(
-            der_elevation_m,
-            der_elevation_ft,
-        )
-        values = [
-            "",
-            runway_id,
-            der_runway_id,
-            der_elevation_value,
-            "",
-            "" if runway_magnetic_bearing is None else f"{runway_magnetic_bearing:.3f}",
-            f"{runway_true_bearing:.3f}",
-            "",
-            "",
-            "",
-            "",
-            "",
-            f"{start_lat:.10f}",
-            f"{start_lon:.10f}",
-            status,
-        ]
-
-        for column, value in enumerate(values):
-            item = QTableWidgetItem(value)
-            item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
-            if column == COL_SELECT:
-                item.setFlags(item.flags() & ~Qt.ItemFlag.ItemIsEditable)
-                item.setToolTip("勾选后参与 AIP 障碍物校核")
-            elif column in {COL_DER_ELEVATION, COL_RUNWAY_MAG, COL_OFFSET_MAG, COL_CLEARWAY} and is_available:
-                item.setFlags(item.flags() | Qt.ItemFlag.ItemIsEditable)
-                if column == COL_DER_ELEVATION:
-                    item.setToolTip("可人工覆盖跑道末端高度；单位由右侧列选择。")
-                elif column == COL_RUNWAY_MAG:
-                    item.setToolTip("可人工覆盖跑道磁方位；校核时会用本次磁差换算为跑道真方位。")
-                elif column == COL_OFFSET_MAG:
-                    item.setToolTip("选择偏置场景时必填，例如 170。")
-                else:
-                    item.setToolTip("可选。净空道距离只改变保护区起点，输出距离仍以跑道末端为基准。")
-            else:
-                item.setFlags(item.flags() & ~Qt.ItemFlag.ItemIsEditable)
-
-            if is_available and column == COL_STATUS:
-                item.setForeground(QBrush(QColor("#0f766e")))
-            elif not is_available:
-                item.setForeground(QBrush(QColor("#b42318")))
-            self.setItem(row, column, item)
-            if column == COL_SELECT:
-                self.setCellWidget(
-                    row,
-                    column,
-                    centered_table_checkbox(
-                        checked=is_available,
-                        enabled=is_available,
-                        tooltip="勾选后参与 AIP 障碍物校核",
-                    ),
+        with QSignalBlocker(self):
+            row = self.rowCount()
+            self.insertRow(row)
+            self._der_metadata.append(
+                (
+                    start_lat if der_threshold_lat is None else der_threshold_lat,
+                    start_lon if der_threshold_lon is None else der_threshold_lon,
+                    der_threshold_displacement_m,
                 )
+            )
+            self._nav_true_bearings.append(float(runway_true_bearing))
+            self._source_magnetic_bearings.append(source_magnetic_bearing)
+            self._runway_bearing_modes.append("auto")
+            is_available = status == AVAILABLE_STATUS
+            runway_magnetic_bearing = self._runway_magnetic_bearing(runway_true_bearing)
+            der_elevation_value, der_elevation_unit = self._default_der_elevation(
+                der_elevation_m,
+                der_elevation_ft,
+            )
+            values = [
+                "",
+                runway_id,
+                der_runway_id,
+                der_elevation_value,
+                "",
+                "" if runway_magnetic_bearing is None else f"{runway_magnetic_bearing:.3f}",
+                f"{runway_true_bearing:.3f}",
+                "",
+                "",
+                "",
+                "",
+                "",
+                f"{start_lat:.10f}",
+                f"{start_lon:.10f}",
+                status,
+            ]
 
-        unit_combo = self._elevation_unit_combo(is_available, der_elevation_unit)
-        self.setCellWidget(row, COL_DER_ELEVATION_UNIT, unit_combo)
+            for column, value in enumerate(values):
+                item = QTableWidgetItem(value)
+                item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+                if column == COL_SELECT:
+                    item.setFlags(item.flags() & ~Qt.ItemFlag.ItemIsEditable)
+                    item.setToolTip("勾选后参与 AIP 障碍物校核")
+                elif column in {COL_DER_ELEVATION, COL_RUNWAY_MAG, COL_OFFSET_MAG, COL_CLEARWAY} and is_available:
+                    item.setFlags(item.flags() | Qt.ItemFlag.ItemIsEditable)
+                    if column == COL_DER_ELEVATION:
+                        item.setToolTip("可人工覆盖跑道末端高度；单位由右侧列选择。")
+                    elif column == COL_RUNWAY_MAG:
+                        tip = "可人工覆盖跑道磁方位；清空后恢复自动方位。"
+                        if source_magnetic_bearing is not None:
+                            tip += "导航库未提供磁差，自动真方位由源磁方位和本次补录磁差计算。"
+                        else:
+                            tip += "自动行保持导航库真方位；人工方位使用本次磁差换算。"
+                        item.setToolTip(tip)
+                    elif column == COL_OFFSET_MAG:
+                        item.setToolTip("选择偏置场景时必填，例如 170。")
+                    else:
+                        item.setToolTip("可选。净空道距离只改变保护区起点，输出距离仍以跑道末端为基准。")
+                else:
+                    item.setFlags(item.flags() & ~Qt.ItemFlag.ItemIsEditable)
 
-        combo = self._scenario_combo(is_available)
-        self.setCellWidget(row, COL_SCENARIO, combo)
-        combo.currentIndexChanged.connect(lambda _index, widget=combo: self._handle_scenario_changed(widget))
-        self._runway_bearing_modes[row] = "auto"
-        self._update_offset_display(row)
+                if is_available and column == COL_STATUS:
+                    item.setForeground(QBrush(QColor("#0f766e")))
+                elif not is_available:
+                    item.setForeground(QBrush(QColor("#b42318")))
+                self.setItem(row, column, item)
+                if column == COL_SELECT:
+                    self.setCellWidget(
+                        row,
+                        column,
+                        centered_table_checkbox(
+                            checked=is_available,
+                            enabled=is_available,
+                            tooltip="勾选后参与 AIP 障碍物校核",
+                        ),
+                    )
+
+            unit_combo = self._elevation_unit_combo(is_available, der_elevation_unit)
+            self.setCellWidget(row, COL_DER_ELEVATION_UNIT, unit_combo)
+            unit_combo.currentIndexChanged.connect(lambda _index: self.inputs_changed.emit())
+            checkbox = self.cellWidget(row, COL_SELECT).findChild(QCheckBox)
+            checkbox.toggled.connect(lambda _checked: self.inputs_changed.emit())
+
+            combo = self._scenario_combo(is_available)
+            self.setCellWidget(row, COL_SCENARIO, combo)
+            combo.currentIndexChanged.connect(lambda _index, widget=combo: self._handle_scenario_changed(widget))
+            self._runway_bearing_modes[row] = "auto"
+            self._update_offset_display(row)
 
     def selected_runway_ids(self) -> list[str]:
         selected: list[str] = []
@@ -258,9 +274,9 @@ class AipRunwayTable(QTableWidget):
     def runway_magnetic_bearing_overrides(self) -> dict[str, float]:
         """Return only manually edited runway magnetic-bearing overrides.
 
-        Automatic rows are derived from the navigation database true bearing.
-        Omitting them lets the checking service use that true bearing directly,
-        rather than relying on an equivalent display-value round trip.
+        The parser resolves automatic rows from the original source bearing
+        and, only when needed, the supplied missing-variation repair. Omitting
+        automatic rows avoids turning rounded display values into overrides.
         """
         overrides: dict[str, float] = {}
         for row in range(self.rowCount()):
@@ -362,23 +378,26 @@ class AipRunwayTable(QTableWidget):
                 updated = self._update_runway_true_display(row)
             else:
                 self._runway_bearing_modes[row] = "auto"
-                self.blockSignals(True)
+                blocker = QSignalBlocker(self)
                 try:
-                    self._restore_navigation_true_bearing(row)
+                    self._restore_automatic_true_bearing(row)
                     self._update_runway_magnetic_display(row)
                 finally:
-                    self.blockSignals(False)
+                    blocker.unblock()
                 updated = True
             if updated:
                 self._update_der_coordinate_display(item.row())
             self._update_offset_display(item.row())
         elif item.column() in {COL_OFFSET_MAG, COL_CLEARWAY}:
             self._update_offset_display(item.row())
+        if item.column() in {COL_DER_ELEVATION, COL_RUNWAY_MAG, COL_OFFSET_MAG, COL_CLEARWAY}:
+            self.inputs_changed.emit()
 
     def _handle_scenario_changed(self, widget: QComboBox) -> None:
         row = self._row_for_widget(widget)
         if row >= 0:
             self._update_offset_display(row)
+            self.inputs_changed.emit()
 
     def _update_runway_magnetic_display(self, row: int) -> None:
         true_item = self.item(row, COL_RUNWAY_TRUE)
@@ -388,12 +407,33 @@ class AipRunwayTable(QTableWidget):
         if self.magnetic_variation is None:
             mag_item.setText("")
             return
-        mag_item.setText(f"{self._runway_magnetic_bearing(float(true_item.text())):.3f}")
+        source_magnetic = self._source_magnetic_bearings[row]
+        magnetic = (
+            source_magnetic if source_magnetic is not None
+            else self._runway_magnetic_bearing(self._runway_true_bearing(row))
+        )
+        mag_item.setText(f"{magnetic:.3f}")
 
-    def _restore_navigation_true_bearing(self, row: int) -> None:
+    def _runway_true_bearing(self, row: int) -> float:
+        """Resolve from full-precision inputs, never from formatted cells."""
+        if self._runway_bearing_modes[row] == "manual":
+            return true_bearing_from_magnetic(
+                float(self._runway_magnetic_text(row)), self.magnetic_variation,
+            )
+        source_magnetic = self._source_magnetic_bearings[row]
+        if source_magnetic is not None:
+            return true_bearing_from_magnetic(source_magnetic, self.magnetic_variation)
+        return self._nav_true_bearings[row]
+
+    def _restore_automatic_true_bearing(self, row: int) -> None:
         true_item = self.item(row, COL_RUNWAY_TRUE)
         if true_item is not None and 0 <= row < len(self._nav_true_bearings):
-            true_item.setText(f"{self._nav_true_bearings[row]:.3f}")
+            try:
+                bearing = self._runway_true_bearing(row)
+            except ValueError:
+                true_item.setText("")
+            else:
+                true_item.setText(f"{bearing:.3f}")
 
     def has_manual_bearing_overrides(self) -> bool:
         return any(mode == "manual" for mode in self._runway_bearing_modes)
@@ -408,10 +448,7 @@ class AipRunwayTable(QTableWidget):
             true_item.setText("")
             return False
         try:
-            runway_true_bearing = true_bearing_from_magnetic(
-                float(text),
-                self.magnetic_variation,
-            )
+            runway_true_bearing = self._runway_true_bearing(row)
         except ValueError:
             true_item.setText("")
             return False
@@ -434,7 +471,7 @@ class AipRunwayTable(QTableWidget):
             der_point = corrected_der_point(
                 threshold_lat,
                 threshold_lon,
-                float(text),
+                self._runway_true_bearing(row),
                 displacement_m,
             )
         except ValueError:
@@ -454,7 +491,7 @@ class AipRunwayTable(QTableWidget):
         if true_item is None or offset_item is None or effective_item is None or delta_item is None:
             return
 
-        self.blockSignals(True)
+        blocker = QSignalBlocker(self)
         try:
             runway_bearing_error = self._runway_bearing_error(row)
             if runway_bearing_error is not None:
@@ -489,7 +526,7 @@ class AipRunwayTable(QTableWidget):
                 return
 
             departure_bearing = resolve_departure_bearing(
-                float(true_item.text()),
+                self._runway_true_bearing(row),
                 offset_magnetic_bearing_deg=float(offset_text),
                 magnetic_variation_deg=self.magnetic_variation,
             )
@@ -501,7 +538,7 @@ class AipRunwayTable(QTableWidget):
             delta_item.setText("")
             self._set_status(row, "偏置输入错误", "#b42318")
         finally:
-            self.blockSignals(False)
+            blocker.unblock()
 
     def _clearway_error(self, row: int) -> str | None:
         clearway_item = self.item(row, COL_CLEARWAY)

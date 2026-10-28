@@ -79,6 +79,12 @@ def export_obstacle_check_results_xlsx(
     _write_summary(summary_sheet, result)
     _write_results(result_sheet, result)
     _write_skipped_runways(skipped_sheet, result)
+    if result.data_warnings:
+        data_sheet = workbook.create_sheet("导航数据提示")
+        data_sheet.append(["序号", "原始导航数据问题"])
+        for number, warning in enumerate(result.data_warnings, start=1):
+            data_sheet.append([number, warning])
+        _style_table(data_sheet)
     workbook.save(output)
     workbook.close()
     return output
@@ -91,7 +97,16 @@ def _write_control_obstacles(sheet, result: AirportObstacleCheckResult) -> None:
         sheet.column_dimensions[column].width = width
 
     current_row = 1
-    for runway_id, scenario_id, uses_offset in _control_blocks(result):
+    if not result.check_complete:
+        sheet.merge_cells("A1:E1")
+        cell = sheet.cell(1, 1, result.completeness_status + "；详见校核结果与未校验跑道。")
+        cell.fill = MANUAL_REVIEW_FILL
+        cell.font = Font(bold=True, color="9C0006")
+        cell.alignment = Alignment(wrap_text=True, vertical="center")
+        sheet.row_dimensions[1].height = 42
+        current_row = 3
+    blocks = _control_blocks(result)
+    for runway_id, scenario_id, uses_offset in blocks:
         block_checks = [
             check
             for check in result.checks
@@ -101,8 +116,20 @@ def _write_control_obstacles(sheet, result: AirportObstacleCheckResult) -> None:
         checks = [
             check
             for check in block_checks
-            if check.is_intruding
+            if check.is_intruding or check.needs_manual_review
         ]
+        notes = []
+        if not result.valid_obstacle_count:
+            notes.append("无有效障碍物数据，无法形成校核结论")
+        if result.input_issues:
+            notes.append(f"输入记录不完整：{len(result.input_issues)} 条输入错误，尚不能排除控制障碍物")
+        if any(check.needs_manual_review for check in checks):
+            notes.append("需人工复核，尚不能排除控制障碍物")
+        if scenario_id == "__skipped__":
+            notes.extend(
+                f"未完成校核：{issue.message}"
+                for issue in result.skipped_runways if issue.runway_id == runway_id
+            )
         current_row = _write_control_block(
             sheet,
             current_row,
@@ -110,10 +137,14 @@ def _write_control_obstacles(sheet, result: AirportObstacleCheckResult) -> None:
             uses_offset,
             checks,
             _control_block_der_warning(result, runway_id, scenario_id, block_checks),
+            "；".join(notes),
         )
 
-    if current_row == 1:
-        _write_control_block(sheet, current_row, "未选择跑道", False, [], "")
+    if not blocks:
+        _write_control_block(
+            sheet, current_row, "未选择跑道", False, [], "",
+            result.completeness_status + "；无可用校核场景",
+        )
 
 
 def _control_blocks(result: AirportObstacleCheckResult) -> list[tuple[str, str, bool]]:
@@ -125,15 +156,17 @@ def _control_blocks(result: AirportObstacleCheckResult) -> list[tuple[str, str, 
             continue
         blocks.append((area.runway_id, area.scenario_id, area.uses_offset_bearing))
         seen.add(key)
-    if blocks:
-        return blocks
-
     for check in result.checks:
         key = (check.runway_id, check.scenario_id)
         if key in seen:
             continue
         blocks.append((check.runway_id, check.scenario_id, check.uses_offset_bearing))
         seen.add(key)
+    for issue in result.skipped_runways:
+        key = (issue.runway_id, "__skipped__")
+        if key not in seen:
+            blocks.append((issue.runway_id, "__skipped__", False))
+            seen.add(key)
     return blocks
 
 
@@ -163,6 +196,7 @@ def _write_control_block(
     uses_offset: bool,
     checks: list[Any],
     der_warning_note: str,
+    incomplete_note: str = "",
 ) -> int:
     title = f"{runway_id}跑道"
     if uses_offset:
@@ -189,13 +223,15 @@ def _write_control_block(
 
     data_row = header_row + 1
     if not checks:
-        values = ["", "无控制障碍物", "", "", der_warning_note]
+        values = [
+            "", incomplete_note or "无控制障碍物", "", "", der_warning_note,
+        ]
         for column, value in enumerate(values, start=1):
             cell = sheet.cell(data_row, column, value)
             cell.alignment = Alignment(
                 horizontal="center",
                 vertical="center",
-                wrap_text=column == 5,
+                wrap_text=column in {2, 5},
             )
             cell.border = THIN_BORDER
         return data_row + 4
@@ -207,7 +243,10 @@ def _write_control_block(
             _control_name(record),
             "" if check.height_difference_ft is None else check.height_difference_ft,
             _report_number(check.along_track_m, 0),
-            check.review_note,
+            "\n".join(filter(None, [
+                check.review_note,
+                f"需人工复核：{check.vertical_reason}" if check.needs_manual_review else "",
+            ])),
         ]
         for column, value in enumerate(values, start=1):
             cell = sheet.cell(data_row, column, value)
@@ -217,6 +256,15 @@ def _write_control_block(
                 wrap_text=column in {2, 5},
             )
             cell.border = THIN_BORDER
+            if check.needs_manual_review:
+                cell.fill = MANUAL_REVIEW_FILL
+        data_row += 1
+    if incomplete_note:
+        sheet.merge_cells(start_row=data_row, start_column=1, end_row=data_row, end_column=5)
+        cell = sheet.cell(data_row, 1, incomplete_note)
+        cell.fill = MANUAL_REVIEW_FILL
+        cell.alignment = Alignment(wrap_text=True, vertical="center")
+        sheet.row_dimensions[data_row].height = 36
         data_row += 1
     return data_row + 3
 
@@ -258,7 +306,11 @@ def _write_summary(sheet, result: AirportObstacleCheckResult) -> None:
         ("水平命中但未侵入剖面", result.horizontal_clear_count),
         ("需人工复核", result.manual_review_count),
         ("未校验跑道", len(result.skipped_runways)),
+        ("校核完整性", result.completeness_status),
+        ("导航数据提示", len(result.data_warnings)),
     ]
+    if result.data_warnings:
+        summary_rows.append(("导航数据说明", "原始数据问题见“导航数据提示”；计算采用本次确认的有效输入。"))
     for row in summary_rows:
         sheet.append(row)
     _style_table(sheet)

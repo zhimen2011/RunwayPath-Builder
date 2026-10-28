@@ -3,7 +3,10 @@
 from __future__ import annotations
 
 import math
+import os
 import threading
+from copy import deepcopy
+from dataclasses import replace
 from pathlib import Path
 
 from PySide6.QtCore import QObject, QSettings, QThread, QTimer, QUrl, Qt, Signal, Slot
@@ -17,6 +20,7 @@ from PySide6.QtWidgets import (
     QProgressDialog,
     QTableWidgetItem,
 )
+from runway_path_builder import __version__
 
 from runway_path_builder.exporters.csv_nav_issue_exporter import (
     export_csv_nav_parse_issue_summary_xlsx,
@@ -33,7 +37,7 @@ from runway_path_builder.exporters.obstacle_excel_exporter import (
     export_obstacle_check_results_xlsx,
 )
 from runway_path_builder.exporters.obstacle_kml_exporter import export_obstacle_check_kml
-from runway_path_builder.exporters.output_transaction import write_output_group
+from runway_path_builder.exporters.output_transaction import OutputRecoveryError, write_output_group
 from runway_path_builder.parsers.arp_reference import (
     ArpReference,
     parse_arp_reference_line,
@@ -45,6 +49,12 @@ from runway_path_builder.parsers.obstacle_excel_parser import parse_obstacle_exc
 from runway_path_builder.parsers.obstacle_records import ObstacleInputIssue, ObstacleRecord
 from runway_path_builder.services.batch_generator import generate_selected_runway_path_areas
 from runway_path_builder.services.geometry import haversine_m
+from runway_path_builder.services.faa_batch import (
+    FaaBatchResult,
+    check_faa_batch,
+    reset_faa_batch_screening,
+    screen_faa_batch,
+)
 from runway_path_builder.services.obstacle_check import (
     NearbyAirportHorizontalSearchResult,
     NearbyAirportManualFtSearchResult,
@@ -60,6 +70,7 @@ from runway_path_builder.services.obstacle_check import (
     locate_manual_reference_polar_points_for_airport,
     locate_manual_runway_polar_ft_points_nearby_databases,
     locate_manual_runway_polar_points_nearby_databases,
+    retain_screening_diagnostics,
 )
 from runway_path_builder.services.manual_result_selection import (
     ManualFinalResult,
@@ -69,16 +80,19 @@ from runway_path_builder.services.manual_result_selection import (
 from runway_path_builder.services.runway_path_area import (
     PathAreaParameters,
     corrected_der_runway_for_context,
+    magnetic_bearing_from_true,
 )
 from runway_path_builder.parsers.faa_case import (
     FaaCaseRecord,
     fetch_faa_case,
-    normalize_faa_asn,
+    parse_faa_asn_input,
 )
 from runway_path_builder.storage.eosid_route_store import EosidRouteStore
 from runway_path_builder.storage.nav_database_store import ImportedNavDatabase, NavDatabaseStore
 from runway_path_builder.ui.panels import MainWindowPanels, build_main_panels
+from runway_path_builder.ui.faa_batch_controller import FaaBatchController, FaaBatchProgressDialog
 from runway_path_builder.ui.styles import build_stylesheet
+from runway_path_builder.ui.task_progress import TaskProgressDialog
 from runway_path_builder.utils.units import meters_to_feet
 
 
@@ -141,7 +155,7 @@ class _NavImportWorker(QObject):
 
 class _AipCheckWorker(QObject):
     succeeded = Signal(object)
-    failed = Signal(str)
+    failed = Signal(object)
     cancelled = Signal()
     progress = Signal(int, str)
     finished = Signal()
@@ -187,18 +201,19 @@ class _AipCheckWorker(QObject):
             self.progress.emit(88, "生成 Excel 和 KML")
             xlsx_path = self.job["xlsx_path"]
             kml_path = self.job["kml_path"]
-            write_output_group(
+            written = write_output_group(
                 [
                     (xlsx_path, lambda path: export_obstacle_check_results_xlsx(result, path)),
                     (kml_path, lambda path: export_obstacle_check_kml(result, path)),
-                ]
+                ],
+                cancel_check=self._cancel.is_set,
             )
             self.progress.emit(100, "AIP 障碍物校核完成")
-            self.succeeded.emit((result, xlsx_path, kml_path))
+            self.succeeded.emit((result, xlsx_path, kml_path, tuple(getattr(written, "cleanup_warnings", ()))))
         except InterruptedError:
             self.cancelled.emit()
         except Exception as exc:
-            self.failed.emit(str(exc))
+            self.failed.emit(exc)
         finally:
             self.finished.emit()
 
@@ -243,6 +258,12 @@ class _ManualSearchWorker(QObject):
             self.finished.emit()
 
     def _screen(self, mode: str, cancel_check):
+        if mode == "faa_batch":
+            return screen_faa_batch(
+                self.job["batch"], self.job["databases"], self.job["parameters"],
+                eosid_routes=self.job["eosid_routes"],
+                progress_callback=self.progress.emit, cancel_check=cancel_check,
+            )
         if mode in {"coordinate", "faa_asn"}:
             self.progress.emit(20, "检索附近机场和保护区")
             return locate_manual_point_nearby_databases(
@@ -279,9 +300,14 @@ class _ManualSearchWorker(QObject):
         )
 
     def _final(self, mode: str, cancel_check):
+        if mode == "faa_batch":
+            return check_faa_batch(
+                self.job["batch"],
+                progress_callback=self.progress.emit, cancel_check=cancel_check,
+            )
         if mode in {"coordinate", "faa_asn"}:
             self.progress.emit(20, "执行附近保护区高度校核")
-            return locate_manual_ft_obstacle_nearby_databases(
+            result = locate_manual_ft_obstacle_nearby_databases(
                 self.job["databases"],
                 self.job["latitude"],
                 self.job["longitude"],
@@ -292,6 +318,7 @@ class _ManualSearchWorker(QObject):
                 eosid_routes=self.job["eosid_routes"],
                 cancel_check=cancel_check,
             )
+            return retain_screening_diagnostics(result, self.job["screening_result"])
         if mode == "runway_polar":
             self.progress.emit(20, "执行跑道入口极坐标高度校核")
             return locate_manual_runway_polar_ft_points_nearby_databases(
@@ -303,7 +330,7 @@ class _ManualSearchWorker(QObject):
                 cancel_check=cancel_check,
             )
         self.progress.emit(20, "执行基准点极坐标高度校核")
-        return locate_manual_reference_polar_ft_points_for_airport(
+        result = locate_manual_reference_polar_ft_points_for_airport(
             self.job["db_path"],
             self.job["screening_result"].points,
             self.job["elevation_ft"],
@@ -311,14 +338,45 @@ class _ManualSearchWorker(QObject):
             eosid_routes=self.job["eosid_routes"],
             cancel_check=cancel_check,
         )
+        return replace(result, point_results=[
+            replace(final_point, search_result=retain_screening_diagnostics(
+                final_point.search_result, screened_point.search_result
+            ))
+            for final_point, screened_point in zip(
+                result.point_results, self.job["screening_result"].point_results, strict=True
+            )
+        ])
 
 
-class MainWindow(QMainWindow):
+class MainWindow(FaaBatchController, QMainWindow):
     """Main PySide6 window with three independent workbench screens."""
+
+    # Declare cross-thread receivers on the actual QObject subclass. Inherited
+    # Python mixin slots can acquire a dynamic receiver with the wrong affinity
+    # in PySide after repeated connections; explicit queued signals target these.
+    @Slot(int, str)
+    def _update_faa_batch_progress(self, value, message):
+        FaaBatchController._update_faa_batch_progress(self, value, message)
+
+    @Slot(int, object)
+    def _handle_faa_batch_lookup_result(self, revision, batch):
+        FaaBatchController._handle_faa_batch_lookup_result(self, revision, batch)
+
+    @Slot(int, str)
+    def _handle_faa_batch_lookup_failure(self, revision, message):
+        FaaBatchController._handle_faa_batch_lookup_failure(self, revision, message)
+
+    @Slot()
+    def _finish_faa_batch_lookup(self):
+        FaaBatchController._finish_faa_batch_lookup(self)
 
     def __init__(self) -> None:
         super().__init__()
-        self.settings = QSettings("RunwayPathBuilder", "RunwayPathBuilder")
+        settings_file = os.environ.get("RUNWAY_PATH_BUILDER_SETTINGS_FILE")
+        self.settings = (
+            QSettings(settings_file, QSettings.Format.IniFormat)
+            if settings_file else QSettings("RunwayPathBuilder", "RunwayPathBuilder")
+        )
         self.nav_store = NavDatabaseStore()
         self.eosid_route_store = EosidRouteStore()
         self.active_database: ImportedNavDatabase | None = None
@@ -328,18 +386,23 @@ class MainWindow(QMainWindow):
             NearbyAirportHorizontalSearchResult
             | ManualRunwayPolarHorizontalBatchResult
             | ManualReferencePolarHorizontalBatchResult
+            | FaaBatchResult
             | None
         ) = None
         self.manual_final_result: ManualFinalResult | None = None
         self.manual_faa_case: FaaCaseRecord | None = None
+        self._init_faa_batch_state()
+        self._manual_height_revision = 0
+        self._aip_result_revision = 0
         self._faa_lookup_thread: QThread | None = None
         self._faa_lookup_worker: _FaaCaseLookupWorker | None = None
         self._nav_import_thread: QThread | None = None
         self._nav_import_worker: _NavImportWorker | None = None
-        self._nav_import_progress: QProgressDialog | None = None
+        self._nav_import_progress: TaskProgressDialog | None = None
         self._aip_check_thread: QThread | None = None
         self._aip_check_worker: _AipCheckWorker | None = None
-        self._aip_check_progress: QProgressDialog | None = None
+        self._aip_check_progress: TaskProgressDialog | None = None
+        self._aip_check_job: dict | None = None
         self._manual_search_thread: QThread | None = None
         self._manual_search_worker: _ManualSearchWorker | None = None
         self._manual_search_progress: QProgressDialog | None = None
@@ -349,7 +412,7 @@ class MainWindow(QMainWindow):
         self.aip_nav_magnetic_variation: float | None = None
         self.aip_magnetic_variation: float | None = None
 
-        self.setWindowTitle("RunwayPath Builder")
+        self.setWindowTitle(f"RunwayPath Builder {__version__}")
         self.resize(1220, 820)
         self.setMinimumSize(1020, 740)
 
@@ -455,8 +518,11 @@ class MainWindow(QMainWindow):
         self.ui.manual_obstacle.export_all_button.clicked.connect(self._export_all_manual_results)
         self.manual_input_mode_combo.currentIndexChanged.connect(self._update_manual_input_mode)
         self.manual_coordinate_edit.textChanged.connect(self._reset_manual_obstacle_screening)
+        self.manual_elevation_edit.textChanged.connect(self._invalidate_manual_height_result)
+        self.manual_elevation_unit_combo.currentIndexChanged.connect(self._invalidate_manual_height_result)
         self.manual_faa_asn_edit.textChanged.connect(self._handle_manual_faa_asn_changed)
         self.ui.manual_obstacle.faa_lookup_button.clicked.connect(self._lookup_manual_faa_case)
+        self._connect_faa_batch_signals()
         self.manual_polar_airport_combo.currentTextChanged.connect(self._handle_manual_polar_airport_changed)
         self.manual_polar_runway_combo.currentTextChanged.connect(self._reset_manual_obstacle_screening)
         self.manual_polar_bearing_edit.textChanged.connect(self._reset_manual_obstacle_screening)
@@ -474,6 +540,10 @@ class MainWindow(QMainWindow):
         self.ui.manual_obstacle.eosid_delete_button.clicked.connect(self._delete_selected_eosid_route)
         self.eosid_airport_combo.currentTextChanged.connect(self._handle_eosid_airport_changed)
         self.obstacle_excel_path_edit.editingFinished.connect(self._save_settings)
+        self.obstacle_excel_path_edit.textChanged.connect(self._invalidate_aip_result)
+        self.arp_coordinate_edit.textChanged.connect(self._invalidate_aip_result)
+        self.aip_airport_combo.currentTextChanged.connect(self._reset_aip_runways)
+        self.aip_runway_table.inputs_changed.connect(self._invalidate_aip_result)
         self.ui.aip_obstacle.browse_excel_button.clicked.connect(self._browse_obstacle_excel)
         self.ui.aip_obstacle.airport_list_button.clicked.connect(self.aip_airport_combo.showPopup)
         self.ui.aip_obstacle.load_runways_button.clicked.connect(self._load_aip_runways)
@@ -513,38 +583,57 @@ class MainWindow(QMainWindow):
             return
         thread = QThread(self)
         worker = _NavImportWorker(self.nav_store, Path(path))
-        progress = QProgressDialog("准备导入导航数据库", "取消", 0, 100, self)
-        progress.setWindowTitle("导入导航数据库")
-        progress.setWindowModality(Qt.WindowModality.WindowModal)
-        progress.setAutoClose(False)
+        progress = TaskProgressDialog("准备导入导航数据库", "导入导航数据库", self)
         worker.moveToThread(thread)
         thread.started.connect(worker.run)
-        worker.progress.connect(progress.setValue)
-        worker.progress.connect(lambda _value, text: progress.setLabelText(text))
-        progress.canceled.connect(worker.cancel)
-        worker.succeeded.connect(self._handle_nav_import_success)
-        worker.failed.connect(self._show_error)
-        worker.cancelled.connect(lambda: self.statusBar().showMessage("导航数据库导入已取消"))
+        worker.progress.connect(self._update_nav_import_progress, Qt.ConnectionType.QueuedConnection)
+        progress.canceled.connect(worker.cancel, Qt.ConnectionType.DirectConnection)
+        worker.succeeded.connect(self._handle_nav_import_success, Qt.ConnectionType.QueuedConnection)
+        worker.failed.connect(self._handle_nav_import_error, Qt.ConnectionType.QueuedConnection)
+        worker.cancelled.connect(self._handle_nav_import_cancelled, Qt.ConnectionType.QueuedConnection)
         worker.finished.connect(thread.quit)
         worker.finished.connect(worker.deleteLater)
-        thread.finished.connect(lambda: self._finish_nav_import(thread))
+        thread.finished.connect(self._finish_nav_import, Qt.ConnectionType.QueuedConnection)
         self._nav_import_thread = thread
         self._nav_import_worker = worker
         self._nav_import_progress = progress
         progress.show()
         thread.start()
 
+    @Slot(int, str)
+    def _update_nav_import_progress(self, value: int, text: str) -> None:
+        if self._nav_import_progress is not None:
+            self._nav_import_progress.setValue(value)
+            self._nav_import_progress.setLabelText(text)
+
+    @Slot(str)
+    def _handle_nav_import_error(self, message: str) -> None:
+        self._show_error(message)
+
+    @Slot()
+    def _handle_nav_import_cancelled(self) -> None:
+        self.statusBar().showMessage("导航数据库导入已取消")
+
+    @Slot(object)
     def _handle_nav_import_success(self, imported: ImportedNavDatabase) -> None:
+        self._invalidate_navigation_results()
         self._refresh_database_list(imported.database_id)
         self._load_airports_from_active_database(show_errors=True)
         self._log(f"已导入或激活导航数据库: {imported.display_name}（{imported.airport_count} 个机场）")
-        QMessageBox.information(self, "导入完成", f"已导入或激活导航数据库：{imported.display_name}")
+        message = self.nav_store.last_import_message or f"已导入或激活导航数据库：{imported.display_name}"
+        self._log(message)
+        QMessageBox.information(self, "导入完成", message)
 
-    def _finish_nav_import(self, thread: QThread) -> None:
-        if thread is not self._nav_import_thread:
+    @Slot()
+    def _finish_nav_import(self) -> None:
+        thread = self._nav_import_thread
+        if thread is None:
+            return
+        if not thread.wait(0):
+            QTimer.singleShot(10, self, self._finish_nav_import)
             return
         if self._nav_import_progress is not None:
-            self._nav_import_progress.close()
+            self._nav_import_progress.accept()
             self._nav_import_progress.deleteLater()
         self._nav_import_progress = None
         self._nav_import_worker = None
@@ -561,7 +650,8 @@ class MainWindow(QMainWindow):
         answer = QMessageBox.question(
             self,
             "删除导航数据库",
-            f"确认删除软件内部导航库副本：{database_name}？\n原始文件不会被删除。",
+            f"确认从列表移除导航库：{database_name}？\n"
+            "移除后不再参加检索。内部文件和恢复清单将保留，原始文件不变。",
             QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
             QMessageBox.StandardButton.No,
         )
@@ -569,19 +659,22 @@ class MainWindow(QMainWindow):
             return
         try:
             deleted = self.nav_store.delete_database(str(database_id))
+            self._invalidate_navigation_results()
             self._refresh_database_list()
             if self.active_database is None:
                 self._clear_database_dependent_state()
             else:
                 self._load_airports_from_active_database(show_errors=True)
-            self._log(f"已删除导航数据库: {deleted.display_name}")
-            self.statusBar().showMessage("导航数据库已删除")
+            self._log(f"已移除导航数据库: {deleted.display_name}；{self.nav_store.last_delete_message}")
+            self.statusBar().showMessage("导航数据库已移除，恢复信息见日志")
         except Exception as exc:
             self._show_error(str(exc))
 
     def _refresh_database_list(self, preferred_id: str | None = None) -> None:
         databases = self.nav_store.list_databases()
-        active = self.nav_store.active_database()
+        # A missing active file must remain selected; silently promoting a
+        # fallback here would change the meaning of subsequent screening.
+        active = next((database for database in databases if database.active), None)
         preferred_id = preferred_id or (active.database_id if active else None)
 
         self.database_combo.blockSignals(True)
@@ -604,10 +697,13 @@ class MainWindow(QMainWindow):
         if databases:
             current_id = self.database_combo.currentData()
             if current_id:
-                try:
-                    self.active_database = self.nav_store.set_active(str(current_id))
-                except Exception:
+                if active is not None and current_id == active.database_id:
                     self.active_database = active
+                else:
+                    try:
+                        self.active_database = self.nav_store.set_active(str(current_id))
+                    except Exception:
+                        self.active_database = active
         else:
             self.active_database = None
         self._refresh_manage_database_combo(preferred_id)
@@ -652,9 +748,9 @@ class MainWindow(QMainWindow):
             return
         try:
             self.active_database = self.nav_store.set_active(str(database_id))
+            self._invalidate_navigation_results()
             self._sync_database_combo_selection(str(database_id))
             self._update_database_status()
-            self._reset_aip_runways()
             self._load_airports_from_active_database(show_errors=True)
             self._log(f"已切换导航数据库: {self.active_database.display_name}")
         except Exception as exc:
@@ -669,7 +765,11 @@ class MainWindow(QMainWindow):
         self.ui.nav_database.delete_button.setEnabled(True)
         self.database_status_label.setText(
             f"当前导航库：{self.active_database.display_name}\n"
-            f"机场数量：{self.active_database.airport_count}"
+            + (
+                f"机场数量：{self.active_database.airport_count}"
+                if self.active_database.path.is_file()
+                else "内部文件缺失，请重新导入或手动切换导航库"
+            )
         )
         self.database_status_label.setToolTip(f"内部路径：{self.active_database.path}")
 
@@ -698,7 +798,6 @@ class MainWindow(QMainWindow):
                 database_id=database.database_id,
             )
             for database in ordered
-            if database.path.exists()
         ]
 
     def _nearby_search_databases_for_result(
@@ -858,7 +957,7 @@ class MainWindow(QMainWindow):
         self.runway_table.reset_rows()
         self._reset_aip_runways()
         self._reset_manual_obstacle_screening()
-        self.statusBar().showMessage("当前没有已导入的导航数据库")
+        self.statusBar().showMessage("当前没有已导入的导航数据库，请在导航库管理中手动导入")
 
     def _set_airport_options(self, airport_icaos: list[str], preferred_airport: str) -> None:
         self.airport_combo.blockSignals(True)
@@ -917,12 +1016,31 @@ class MainWindow(QMainWindow):
         self._save_settings()
 
     def _reset_aip_runways(self) -> None:
+        self._invalidate_aip_result()
         self.aip_loaded_airport_icao = None
         self.aip_nav_magnetic_variation = None
         self.aip_magnetic_variation = None
+        self.aip_magnetic_variation_spin.setValue(0.0)
         self.aip_runway_table.reset_rows()
         self.aip_airport_label.setText("机场：未读取")
         self._update_aip_magnetic_variation_summary()
+
+    @Slot()
+    def _invalidate_aip_result(self) -> None:
+        had_result = self.airport_obstacle_table.rowCount() > 0
+        self._aip_result_revision += 1
+        self.airport_obstacle_table.setRowCount(0)
+        if self._aip_check_worker is not None:
+            self._aip_check_worker.cancel()
+        if had_result or self._aip_check_worker is not None:
+            self.statusBar().showMessage("AIP 条件已变更，请重新校核")
+
+    def _invalidate_navigation_results(self) -> None:
+        """A replacement can keep its database id while changing its data."""
+        self._reset_manual_obstacle_screening()
+        self.runway_table.reset_rows()
+        self._reset_aip_runways()
+        self.last_generated_output_dir = None
 
     def _browse_output_dir(self) -> None:
         path = QFileDialog.getExistingDirectory(self, "选择输出目录", str(Path.cwd() / "output"))
@@ -938,6 +1056,7 @@ class MainWindow(QMainWindow):
             "Excel Workbook (*.xlsx);;All Files (*)",
         )
         if path:
+            self._invalidate_aip_result()
             self.obstacle_excel_path_edit.setText(path)
             self._save_settings()
 
@@ -1036,11 +1155,12 @@ class MainWindow(QMainWindow):
 
     def _screen_manual_obstacle(self) -> None:
         try:
-            if self._manual_search_thread is not None:
+            if self._manual_search_thread is not None or self._faa_lookup_thread is not None:
                 raise ValueError("手工障碍物检索正在运行")
             job = self._manual_screening_job()
-            self.manual_final_result = None
-            self.manual_screening_result = None
+            if job["mode"] != "faa_batch":
+                self.manual_final_result = None
+                self.manual_screening_result = None
             self._set_manual_result_export_controls(False)
             self.manual_height_box.setVisible(False)
             self.ui.manual_obstacle.final_check_button.setEnabled(False)
@@ -1057,6 +1177,13 @@ class MainWindow(QMainWindow):
             "eosid_routes": tuple(self._stored_eosid_routes()),
         }
         if mode == "faa_asn":
+            if self.manual_faa_batch is not None:
+                if not any(item.record is not None for item in self.manual_faa_batch.items):
+                    raise ValueError("没有成功查询的编号，请先重试查询")
+                return {
+                    **common, "mode": "faa_batch", "batch": self.manual_faa_batch,
+                    "databases": tuple(self._nearby_search_databases()),
+                }
             record = self._manual_faa_case_record()
             return {
                 **common,
@@ -1128,43 +1255,60 @@ class MainWindow(QMainWindow):
         }
 
     def _start_manual_search(self, job: dict) -> None:
+        job = {**job, "revision": self._manual_result_revision}
+        if job["operation"] == "final" and job["mode"] != "faa_batch":
+            job["height_revision"] = self._manual_height_revision
         thread = QThread(self)
         worker = _ManualSearchWorker(job)
         title = "初筛保护区" if job["operation"] == "screen" else "障碍物高度校核"
-        progress = QProgressDialog("准备手工障碍物检索", "取消", 0, 100, self)
-        progress.setWindowTitle(title)
-        progress.setWindowModality(Qt.WindowModality.WindowModal)
-        progress.setAutoClose(False)
+        if job["mode"] == "faa_batch":
+            progress = FaaBatchProgressDialog("准备手工障碍物检索", title, self)
+        else:
+            progress = QProgressDialog("准备手工障碍物检索", "取消", 0, 100, self)
+            progress.setWindowTitle(title)
+            progress.setWindowModality(Qt.WindowModality.WindowModal)
+            progress.setAutoClose(False)
         worker.moveToThread(thread)
         thread.started.connect(worker.run)
-        worker.progress.connect(self._update_manual_search_progress)
-        progress.canceled.connect(worker.cancel)
-        worker.succeeded.connect(self._handle_manual_search_success)
-        worker.failed.connect(self._show_error)
-        worker.cancelled.connect(self._handle_manual_search_cancelled)
+        worker.progress.connect(self._update_manual_search_progress, Qt.ConnectionType.QueuedConnection)
+        progress.canceled.connect(worker.cancel, Qt.ConnectionType.DirectConnection)
+        worker.succeeded.connect(self._handle_manual_search_success, Qt.ConnectionType.QueuedConnection)
+        worker.failed.connect(self._handle_manual_search_error, Qt.ConnectionType.QueuedConnection)
+        worker.cancelled.connect(self._handle_manual_search_cancelled, Qt.ConnectionType.QueuedConnection)
         worker.finished.connect(thread.quit)
         worker.finished.connect(worker.deleteLater)
-        thread.finished.connect(self._finish_manual_search)
+        thread.finished.connect(self._finish_manual_search, Qt.ConnectionType.QueuedConnection)
         self._manual_search_thread = thread
         self._manual_search_worker = worker
         self._manual_search_progress = progress
         self._manual_search_job = job
         self.ui.manual_obstacle.screen_button.setEnabled(False)
         self.ui.manual_obstacle.final_check_button.setEnabled(False)
+        self.ui.manual_obstacle.faa_lookup_button.setEnabled(False)
+        self.manual_input_mode_combo.setEnabled(False)
+        self._refresh_faa_batch_panel()
         progress.show()
         thread.start()
 
+    @Slot(int, str)
     def _update_manual_search_progress(self, value: int, text: str) -> None:
         if self._manual_search_progress is not None:
             self._manual_search_progress.setValue(value)
             self._manual_search_progress.setLabelText(text)
 
+    @Slot()
     def _finish_manual_search(self) -> None:
         thread = self._manual_search_thread
         if thread is None:
             return
+        if not thread.wait(0):
+            QTimer.singleShot(10, self, self._finish_manual_search)
+            return
         if self._manual_search_progress is not None:
-            self._manual_search_progress.close()
+            if isinstance(self._manual_search_progress, FaaBatchProgressDialog):
+                self._manual_search_progress.accept()
+            else:
+                self._manual_search_progress.close()
             self._manual_search_progress.deleteLater()
         self._manual_search_progress = None
         self._manual_search_worker = None
@@ -1174,28 +1318,51 @@ class MainWindow(QMainWindow):
         self.ui.manual_obstacle.final_check_button.setEnabled(
             self.manual_screening_result is not None and self.manual_screening_result.has_matches
         )
+        self._set_faa_lookup_busy(self._faa_lookup_thread is not None)
+        self._refresh_faa_batch_panel()
         thread.deleteLater()
         self._finish_deferred_close_if_idle()
 
+    @Slot()
     def _handle_manual_search_cancelled(self) -> None:
         job = self._manual_search_job
-        if job is None:
+        if not self._manual_search_job_is_current():
             return
         if job["operation"] == "screen":
             self.statusBar().showMessage("手工障碍物初筛已取消，未更新结果")
         else:
             self.statusBar().showMessage("手工障碍物高度校核已取消，保留初筛结果")
 
+    @Slot(object)
     def _handle_manual_search_success(self, result) -> None:
         job = self._manual_search_job
-        if job is None:
+        if not self._manual_search_job_is_current():
             return
         if job["operation"] == "screen":
             self._present_manual_screening_result(job["mode"], result)
         else:
             self._present_manual_final_result(job["mode"], result)
 
+    @Slot(str)
+    def _handle_manual_search_error(self, message: str) -> None:
+        if self._manual_search_job_is_current():
+            self._show_error(message)
+
+    def _manual_search_job_is_current(self) -> bool:
+        job = self._manual_search_job
+        return bool(
+            job is not None
+            and job.get("revision") == self._manual_result_revision
+            and (
+                "height_revision" not in job
+                or job["height_revision"] == self._manual_height_revision
+            )
+        )
+
     def _present_manual_screening_result(self, mode: str, result) -> None:
+        if isinstance(result, FaaBatchResult):
+            self._present_faa_batch_screening(result)
+            return
         self.manual_screening_result = result
         if isinstance(result, ManualRunwayPolarHorizontalBatchResult):
             self.nearby_obstacle_table.show_runway_polar_horizontal_result(result)
@@ -1226,12 +1393,28 @@ class MainWindow(QMainWindow):
             self._log_nearby_search_warnings(result)
         self.manual_height_box.setVisible(result.has_matches)
         self.ui.manual_obstacle.final_check_button.setEnabled(result.has_matches)
-        if mode == "faa_asn":
-            self.statusBar().showMessage("初筛命中，请确认 FAA 总高后计算最终结果" if result.has_matches else "初筛完成，未找到保护区命中")
+        self._show_manual_screening_status(mode, result)
+
+    def _show_manual_screening_status(self, mode: str, result) -> None:
+        incomplete = _manual_search_incomplete_status(result)
+        if incomplete:
+            message = incomplete
+            if result.has_matches:
+                message += "；可继续计算已命中项"
+        elif result.has_matches:
+            message = (
+                "初筛命中，请确认 FAA 总高后计算最终结果"
+                if mode == "faa_asn"
+                else "初筛命中，请输入高度后计算最终结果"
+            )
         else:
-            self.statusBar().showMessage("初筛命中，请输入高度后计算最终结果" if result.has_matches else "初筛完成，未找到保护区命中")
+            message = "初筛完成，未找到保护区命中"
+        self.statusBar().showMessage(message)
 
     def _present_manual_final_result(self, mode: str, result) -> None:
+        if isinstance(result, FaaBatchResult):
+            self._present_faa_batch_final(result)
+            return
         self.manual_final_result = result
         self._set_manual_result_export_controls(manual_final_result_row_count(result) > 0)
         if isinstance(result, ManualRunwayPolarFtBatchResult):
@@ -1257,7 +1440,11 @@ class MainWindow(QMainWindow):
             if result.has_manual_reviews:
                 self._log(f"垂直剖面需人工复核 {len(result.manual_reviews)} 条")
             self._log_nearby_search_warnings(result)
-        self.statusBar().showMessage("障碍物手动筛选高度校核完成，可选择并导出结果")
+        incomplete = _manual_search_incomplete_status(result)
+        self.statusBar().showMessage(
+            f"高度校核完成，可选择并导出结果；{incomplete}"
+            if incomplete else "障碍物手动筛选高度校核完成，可选择并导出结果"
+        )
 
     def _screen_manual_faa_obstacle(self) -> None:
         record = self._manual_faa_case_record()
@@ -1382,15 +1569,21 @@ class MainWindow(QMainWindow):
 
     def _check_manual_obstacle(self) -> None:
         try:
-            if self._manual_search_thread is not None:
+            if self._manual_search_thread is not None or self._faa_lookup_thread is not None:
                 raise ValueError("手工障碍物检索正在运行")
             if self.manual_screening_result is None:
                 raise ValueError("请先完成保护区初筛")
             if not self.manual_screening_result.has_matches:
                 raise ValueError("初筛未命中保护区，无需输入高度计算最终结果")
-            elevation_ft = self._manual_elevation_ft()
-            job = self._manual_final_job(elevation_ft)
-            self.manual_final_result = None
+            if isinstance(self.manual_screening_result, FaaBatchResult):
+                job = {
+                    "operation": "final", "mode": "faa_batch",
+                    "batch": self.manual_screening_result,
+                }
+            else:
+                elevation_ft = self._manual_elevation_ft()
+                job = self._manual_final_job(elevation_ft)
+                self.manual_final_result = None
             self._set_manual_result_export_controls(False)
             self._start_manual_search(job)
         except Exception as exc:
@@ -1555,7 +1748,9 @@ class MainWindow(QMainWindow):
         selected: bool,
     ) -> tuple[Path, Path]:
         target_dir = self._output_dir() / "nearby_runway_search"
-        if isinstance(result, ManualRunwayPolarFtBatchResult):
+        if isinstance(result, FaaBatchResult):
+            output_path, kml_path = self._export_faa_batch_result(result, target_dir, selected=selected)
+        elif isinstance(result, ManualRunwayPolarFtBatchResult):
             output_path, kml_path = self._export_manual_runway_polar_ft_result(
                 result,
                 target_dir,
@@ -1638,7 +1833,15 @@ class MainWindow(QMainWindow):
         paths = [path for path, _writer in outputs]
         if not self._confirm_group_overwrite(paths):
             raise InterruptedError("已取消导出")
-        write_output_group(outputs)
+        written = write_output_group(outputs)
+        self._report_output_cleanup_warnings(getattr(written, "cleanup_warnings", ()))
+
+    def _report_output_cleanup_warnings(self, warnings) -> None:
+        if not warnings:
+            return
+        message = "\n".join(str(warning) for warning in warnings)
+        self._log(f"输出已成功提交，备份清理提示：{message}")
+        QMessageBox.warning(self, "输出已保存，部分备份待清理", message)
 
     def _confirm_group_overwrite(self, paths: list[Path]) -> bool:
         existing = [path for path in paths if path.exists()]
@@ -1670,20 +1873,39 @@ class MainWindow(QMainWindow):
                 )
             )
         )
+        self._reset_aip_runways()
         try:
             db_path = self._active_nav_db_path()
             airport_icao = self._aip_airport_icao()
             self._save_settings()
             with create_nav_parser(db_path) as parser:
                 airport = parser.get_airport(airport_icao)
+                source_magnetic_variation = airport.magnetic_variation
+                supplemented_variation = (
+                    db_path.suffix.lower() == ".csv" and source_magnetic_variation is None
+                )
+                if supplemented_variation:
+                    variation = self._request_missing_aip_magnetic_variation(airport.icao)
+                    if variation is None:
+                        self.statusBar().showMessage("已取消磁差补录，请重新读取机场跑道")
+                        return
+                    parser.configure_overrides(airport.icao, magnetic_variation=variation)
+                    airport = parser.get_airport(airport.icao)
+                    self._log(f"{airport.icao}: 导航库未提供磁差，本次补录 {variation:.3f}°")
                 runways = parser.get_runways(airport.icao)
                 self._log_nav_parse_issues(parser)
                 self.aip_loaded_airport_icao = airport.icao
-                self.aip_nav_magnetic_variation = airport.magnetic_variation
+                self.aip_nav_magnetic_variation = source_magnetic_variation
                 self.aip_magnetic_variation = airport.magnetic_variation
                 self.aip_magnetic_variation_spin.setValue(airport.magnetic_variation or 0.0)
                 self.aip_runway_table.reset_rows(self.aip_magnetic_variation)
                 for runway in runways:
+                    # Retain the full-precision source magnetic reference only
+                    # for rows whose true bearing required a missing-var repair.
+                    source_magnetic_bearing = (
+                        magnetic_bearing_from_true(runway.bearing, airport.magnetic_variation)
+                        if supplemented_variation else None
+                    )
                     try:
                         context = parser.get_departure_runway_context(airport.icao, runway.runway_id)
                         der_runway = corrected_der_runway_for_context(context)
@@ -1698,6 +1920,7 @@ class MainWindow(QMainWindow):
                             der_threshold_lat=context.der_runway.latitude,
                             der_threshold_lon=context.der_runway.longitude,
                             der_threshold_displacement_m=context.der_runway.threshold_displacement_m,
+                            source_magnetic_bearing=source_magnetic_bearing,
                             status="可分析",
                         )
                     except (LookupError, ValueError) as exc:
@@ -1709,18 +1932,38 @@ class MainWindow(QMainWindow):
                             der_elevation_ft=runway.elevation_ft,
                             start_lat=runway.latitude,
                             start_lon=runway.longitude,
+                            source_magnetic_bearing=source_magnetic_bearing,
                             status=str(exc),
                         )
                 self._update_aip_airport_label(airport)
                 self._update_aip_magnetic_variation_summary()
             self._log(f"{airport_icao}: AIP 障碍物页读取到 {len(runways)} 条跑道")
             if had_manual_override:
-                message = "已重新读取跑道；本次磁差和跑道磁方位人工覆盖已恢复为导航库默认值。"
+                message = (
+                    "已重新读取跑道；跑道磁方位人工覆盖已重置，磁差使用本次重新确认的补录值。"
+                    if supplemented_variation else
+                    "已重新读取跑道；本次磁差和跑道磁方位人工覆盖已恢复为导航库默认值。"
+                )
                 self._log(message)
                 QMessageBox.information(self, "人工覆盖已重置", message)
             self.statusBar().showMessage("AIP 机场跑道读取完成")
         except Exception as exc:
+            self._reset_aip_runways()
             self._show_error(str(exc))
+
+    def _request_missing_aip_magnetic_variation(self, airport_icao: str) -> float | None:
+        """Ask before loading CSV runways that have no source true bearing."""
+        dialog = self.aip_magnetic_variation_dialog
+        previous_title = dialog.windowTitle()
+        dialog.setWindowTitle(f"{airport_icao} 导航库缺少磁差，请补录")
+        self.aip_magnetic_variation_spin.setValue(0.0)
+        try:
+            if dialog.exec() == QDialog.DialogCode.Accepted:
+                return float(self.aip_magnetic_variation_spin.value())
+            self.aip_magnetic_variation_spin.setValue(0.0)
+            return None
+        finally:
+            dialog.setWindowTitle(previous_title)
 
     def _open_aip_magnetic_variation_settings(self) -> None:
         snapshot = self.aip_magnetic_variation
@@ -1732,6 +1975,8 @@ class MainWindow(QMainWindow):
         self.aip_magnetic_variation = float(self.aip_magnetic_variation_spin.value())
         self.aip_runway_table.set_magnetic_variation(self.aip_magnetic_variation)
         self._update_aip_magnetic_variation_summary()
+        if self.aip_magnetic_variation != snapshot:
+            self._invalidate_aip_result()
         self._log(f"AIP 磁差已设置为 {self.aip_magnetic_variation:.3f}°")
 
     def _check_aip_obstacles(self) -> None:
@@ -1782,49 +2027,81 @@ class MainWindow(QMainWindow):
             self._show_error(str(exc))
 
     def _start_aip_check(self, job: dict) -> None:
+        job = {**deepcopy(job), "revision": self._aip_result_revision}
         thread = QThread(self)
         worker = _AipCheckWorker(job)
-        progress = QProgressDialog("准备 AIP 障碍物校核", "取消", 0, 100, self)
-        progress.setWindowTitle("AIP 障碍物校核")
-        progress.setWindowModality(Qt.WindowModality.WindowModal)
-        progress.setAutoClose(False)
+        progress = TaskProgressDialog("准备 AIP 障碍物校核", "AIP 障碍物校核", self)
         worker.moveToThread(thread)
         thread.started.connect(worker.run)
-        worker.progress.connect(progress.setValue)
-        worker.progress.connect(lambda _value, text: progress.setLabelText(text))
-        progress.canceled.connect(worker.cancel)
-        worker.succeeded.connect(
-            lambda payload: self._handle_aip_check_success(
-                payload,
-                job["runway_ids"],
-                job["magnetic_variation"],
-            )
-        )
-        worker.failed.connect(self._show_error)
-        worker.cancelled.connect(lambda: self.statusBar().showMessage("AIP 障碍物校核已取消，未提交输出"))
+        worker.progress.connect(self._update_aip_check_progress, Qt.ConnectionType.QueuedConnection)
+        progress.canceled.connect(worker.cancel, Qt.ConnectionType.DirectConnection)
+        worker.succeeded.connect(self._handle_aip_check_success, Qt.ConnectionType.QueuedConnection)
+        worker.failed.connect(self._handle_aip_check_error, Qt.ConnectionType.QueuedConnection)
+        worker.cancelled.connect(self._handle_aip_check_cancelled, Qt.ConnectionType.QueuedConnection)
         worker.finished.connect(thread.quit)
         worker.finished.connect(worker.deleteLater)
-        thread.finished.connect(lambda: self._finish_aip_check(thread))
+        thread.finished.connect(self._finish_aip_check, Qt.ConnectionType.QueuedConnection)
         self._aip_check_thread = thread
         self._aip_check_worker = worker
         self._aip_check_progress = progress
+        self._aip_check_job = job
         self.ui.aip_obstacle.check_button.setEnabled(False)
         progress.show()
         thread.start()
 
-    def _handle_aip_check_success(self, payload, runway_ids: list[str], magnetic_variation: float) -> None:
-        result, output_path, kml_path = payload
-        self._present_aip_result(result, output_path, kml_path, runway_ids, magnetic_variation)
+    @Slot(int, str)
+    def _update_aip_check_progress(self, value: int, text: str) -> None:
+        if self._aip_check_progress is not None:
+            self._aip_check_progress.setValue(value)
+            self._aip_check_progress.setLabelText(text)
 
-    def _finish_aip_check(self, thread: QThread) -> None:
-        if thread is not self._aip_check_thread:
+    @Slot(object)
+    def _handle_aip_check_error(self, error) -> None:
+        # Output recovery concerns persistent files, even when an input edit
+        # already made the calculation result obsolete.
+        if self._aip_check_job_is_current() or isinstance(error, OutputRecoveryError):
+            self._show_error(str(error))
+        else:
+            self._log(f"已失效 AIP 任务失败：{error}")
+
+    @Slot()
+    def _handle_aip_check_cancelled(self) -> None:
+        if self._aip_check_job_is_current():
+            self.statusBar().showMessage("AIP 障碍物校核已取消，未提交输出")
+
+    @Slot(object)
+    def _handle_aip_check_success(self, payload) -> None:
+        result, output_path, kml_path, cleanup_warnings = payload
+        job = self._aip_check_job
+        if self._aip_check_job_is_current():
+            self._present_aip_result(
+                result, output_path, kml_path, job["runway_ids"], job["magnetic_variation"]
+            )
+        else:
+            self._log(f"AIP 任务按启动时条件生成输出，当前条件已变更，未显示旧结果：{output_path}")
+        self._report_output_cleanup_warnings(cleanup_warnings)
+
+    def _aip_check_job_is_current(self) -> bool:
+        return (
+            self._aip_check_job is not None
+            and self._aip_check_job["revision"] == self._aip_result_revision
+        )
+
+    @Slot()
+    def _finish_aip_check(self) -> None:
+        thread = self._aip_check_thread
+        if thread is None:
+            return
+        if not thread.wait(0):
+            QTimer.singleShot(10, self, self._finish_aip_check)
             return
         if self._aip_check_progress is not None:
-            self._aip_check_progress.close()
+            self._aip_check_progress.accept()
             self._aip_check_progress.deleteLater()
         self._aip_check_progress = None
         self._aip_check_worker = None
         self._aip_check_thread = None
+        self._aip_check_job = None
         self.ui.aip_obstacle.check_button.setEnabled(True)
         thread.deleteLater()
         self._finish_deferred_close_if_idle()
@@ -1865,13 +2142,14 @@ class MainWindow(QMainWindow):
         target_dir = self._airport_output_dir(self._output_dir(), result.airport_icao)
         output_path = target_dir / f"{output_label}_obstacle_check.xlsx"
         kml_path = target_dir / f"{output_label}_obstacle_check.kml"
-        write_output_group(
+        written = write_output_group(
             [
                 (output_path, lambda path: export_obstacle_check_results_xlsx(result, path)),
                 (kml_path, lambda path: export_obstacle_check_kml(result, path)),
             ]
         )
         self._present_aip_result(result, output_path, kml_path, runway_ids, magnetic_variation)
+        self._report_output_cleanup_warnings(getattr(written, "cleanup_warnings", ()))
 
     def _present_aip_result(
         self,
@@ -1893,9 +2171,15 @@ class MainWindow(QMainWindow):
             self._log(f"障碍物输入错误 {location}: {issue.message}")
         for issue in result.skipped_runways:
             self._log(f"未校验 RWY{issue.runway_id}: {issue.message}")
+        data_warnings = getattr(result, "data_warnings", ())
+        for warning in data_warnings:
+            self._log(f"导航数据提示：{warning}")
         self._log(f"AIP 障碍物校核 Excel: {output_path}")
         self._log(f"AIP 障碍物校核 KML: {kml_path}")
-        self.statusBar().showMessage("AIP 障碍物校核完成")
+        self.statusBar().showMessage(
+            f"AIP 障碍物校核：{getattr(result, 'completeness_status', '完成')}"
+            + (f"；{len(data_warnings)} 条导航数据提示见日志" if data_warnings else "")
+        )
 
     def _selected_runway_ids(self) -> list[str]:
         runway_ids = self.runway_table.selected_runway_ids()
@@ -1941,6 +2225,9 @@ class MainWindow(QMainWindow):
                 self._show_error(str(exc))
                 return
             self._update_protection_summary()
+            if self._protection_values() != snapshot:
+                self._reset_manual_obstacle_screening()
+                self._invalidate_aip_result()
             self._save_settings()
             self._log("已更新保护区参数")
         else:
@@ -2004,37 +2291,51 @@ class MainWindow(QMainWindow):
         return str(self.manual_input_mode_combo.currentData() or "coordinate")
 
     def _handle_manual_faa_asn_changed(self, _text: str) -> None:
+        self._faa_input_revision += 1
         self.manual_faa_case = None
+        self.manual_faa_batch = None
         self.manual_faa_summary_label.setText("输入 ASN 后查询 FAA OE/AAA 公开记录。")
         self._reset_manual_obstacle_screening()
+        self._refresh_faa_batch_panel()
         if self._manual_input_mode() == "faa_asn":
             self.ui.manual_obstacle.screen_button.setEnabled(False)
 
     def _lookup_manual_faa_case(self) -> None:
         try:
-            asn = normalize_faa_asn(self.manual_faa_asn_edit.text())
+            if self._faa_lookup_thread is not None or self._manual_search_thread is not None:
+                raise ValueError("请等待当前 FAA 查询或校核任务结束")
+            parsed = parse_faa_asn_input(self.manual_faa_asn_edit.text())
+            if len(parsed.asns) > 1:
+                self._begin_faa_batch(parsed)
+                return
+            asn = parsed.asns[0]
         except ValueError as exc:
             self._show_error(str(exc))
             return
         self.manual_faa_asn_edit.setText(asn)
+        self.manual_faa_batch = None
         self.manual_faa_case = None
         self._reset_manual_obstacle_screening()
+        self._faa_lookup_revision = self._faa_input_revision
         self._set_faa_lookup_busy(True)
         self.manual_faa_summary_label.setText(f"正在查询 FAA ASN {asn}…")
         thread = QThread(self)
         worker = _FaaCaseLookupWorker(asn)
         worker.moveToThread(thread)
         thread.started.connect(worker.run)
-        worker.succeeded.connect(self._handle_manual_faa_record)
-        worker.failed.connect(self._handle_manual_faa_lookup_error)
+        worker.succeeded.connect(self._handle_manual_faa_record, Qt.ConnectionType.QueuedConnection)
+        worker.failed.connect(self._handle_manual_faa_lookup_error, Qt.ConnectionType.QueuedConnection)
         worker.finished.connect(thread.quit)
         worker.finished.connect(worker.deleteLater)
-        thread.finished.connect(lambda: self._finish_manual_faa_lookup(thread))
+        thread.finished.connect(self._finish_single_faa_lookup, Qt.ConnectionType.QueuedConnection)
         self._faa_lookup_thread = thread
         self._faa_lookup_worker = worker
         thread.start()
 
+    @Slot(object)
     def _handle_manual_faa_record(self, record: FaaCaseRecord) -> None:
+        if self._faa_lookup_revision != self._faa_input_revision:
+            return
         self.manual_faa_case = record
         self._apply_manual_faa_case(record)
         self._log(
@@ -2043,13 +2344,25 @@ class MainWindow(QMainWindow):
         )
         self.statusBar().showMessage("FAA 查询完成，请点击“初筛保护区”")
 
+    @Slot(str)
     def _handle_manual_faa_lookup_error(self, message: str) -> None:
+        if self._faa_lookup_revision != self._faa_input_revision:
+            return
         self.manual_faa_case = None
         self.manual_faa_summary_label.setText("FAA 查询失败，未保留旧记录。")
         self._show_error(message)
 
+    @Slot()
+    def _finish_single_faa_lookup(self) -> None:
+        thread = self._faa_lookup_thread
+        if thread is not None:
+            self._finish_manual_faa_lookup(thread)
+
     def _finish_manual_faa_lookup(self, thread: QThread) -> None:
         if thread is not self._faa_lookup_thread:
+            return
+        if not thread.wait(0):
+            QTimer.singleShot(10, self, self._finish_single_faa_lookup)
             return
         self._faa_lookup_thread = None
         self._faa_lookup_worker = None
@@ -2058,10 +2371,13 @@ class MainWindow(QMainWindow):
         self._finish_deferred_close_if_idle()
 
     def _set_faa_lookup_busy(self, busy: bool) -> None:
+        busy = busy or self._manual_search_thread is not None
         self.ui.manual_obstacle.faa_lookup_button.setEnabled(not busy)
         self.manual_faa_asn_edit.setEnabled(not busy)
+        self.manual_input_mode_combo.setEnabled(not busy)
         if self._manual_input_mode() == "faa_asn":
             self.ui.manual_obstacle.screen_button.setEnabled(not busy and self.manual_faa_case is not None)
+        self._refresh_faa_batch_panel()
 
     def _apply_manual_faa_case(self, record: FaaCaseRecord) -> None:
         height_text = (
@@ -2112,6 +2428,7 @@ class MainWindow(QMainWindow):
         if mode == "faa_asn":
             can_screen = can_screen and self.manual_faa_case is not None
         self.ui.manual_obstacle.screen_button.setEnabled(can_screen)
+        self._refresh_faa_batch_panel()
 
     def _handle_manual_polar_airport_changed(self, _text: str) -> None:
         self._load_manual_polar_runways(show_errors=False)
@@ -2238,16 +2555,20 @@ class MainWindow(QMainWindow):
         answer = QMessageBox.question(
             self,
             "删除 EOSID",
-            "确认删除选中的 EOSID 轨迹？",
+            "确认从列表移除选中的 EOSID 轨迹？\n"
+            "移除后不再参加检索。内部文件和恢复清单将保留。",
             QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
             QMessageBox.StandardButton.No,
         )
         if answer != QMessageBox.StandardButton.Yes:
             return
-        if self.eosid_route_store.delete_route(str(route_id)):
-            self._refresh_eosid_routes()
-            self._reset_manual_obstacle_screening()
-            self._log(f"已删除 EOSID 轨迹: {route_id}")
+        try:
+            if self.eosid_route_store.delete_route(str(route_id)):
+                self._refresh_eosid_routes()
+                self._reset_manual_obstacle_screening()
+                self._log(f"已移除 EOSID 轨迹: {route_id}；{self.eosid_route_store.last_delete_message}")
+        except Exception as exc:
+            self._show_error(str(exc))
 
     def _refresh_eosid_routes(self) -> None:
         routes = self.eosid_route_store.list_routes()
@@ -2352,13 +2673,41 @@ class MainWindow(QMainWindow):
                 return normalized[: -len(suffix)], unit
         return normalized, selected_unit
 
+    @Slot()
+    def _invalidate_manual_height_result(self) -> None:
+        """A height edit invalidates vertical results, not horizontal geometry."""
+        if self._manual_input_mode() == "faa_asn" and self.manual_faa_batch is not None:
+            return
+        self._manual_height_revision += 1
+        self.manual_final_result = None
+        self._set_manual_result_export_controls(False)
+        screening = self.manual_screening_result
+        if screening is None:
+            return
+        if isinstance(screening, ManualRunwayPolarHorizontalBatchResult):
+            self.nearby_obstacle_table.show_runway_polar_horizontal_result(screening)
+        elif isinstance(screening, ManualReferencePolarHorizontalBatchResult):
+            self.nearby_obstacle_table.show_reference_polar_horizontal_result(screening)
+        else:
+            self.nearby_obstacle_table.show_horizontal_nearby_result(screening)
+        self.ui.manual_obstacle.final_check_button.setEnabled(
+            screening.has_matches
+            and self._manual_search_thread is None
+            and self._faa_lookup_thread is None
+        )
+        self.statusBar().showMessage("高度或单位已修改，请重新计算最终结果")
+
     def _reset_manual_obstacle_screening(self) -> None:
+        self._manual_result_revision += 1
+        if self.manual_faa_batch is not None:
+            self.manual_faa_batch = reset_faa_batch_screening(self.manual_faa_batch)
         self.manual_screening_result = None
         self.manual_final_result = None
         self.manual_height_box.setVisible(False)
         self.ui.manual_obstacle.final_check_button.setEnabled(False)
         self._set_manual_result_export_controls(False)
         self.nearby_obstacle_table.setRowCount(0)
+        self._refresh_faa_batch_panel()
 
     def _airport_icao(self) -> str:
         value = self.airport_combo.currentText().strip().upper()
@@ -2430,10 +2779,15 @@ class MainWindow(QMainWindow):
         QMessageBox.warning(self, "本地数据已恢复", message)
 
     def _log_nearby_search_warnings(self, result) -> None:
-        for warning in getattr(result, "database_warnings", ()):
-            self._log(f"导航库检索告警: {warning}")
-        for warning in getattr(result, "eosid_warnings", ()):
-            self._log(f"EOSID 告警: {warning}")
+        warnings = getattr(result, "search_warnings", None)
+        if warnings is None:
+            warnings = [
+                *getattr(result, "database_warnings", ()),
+                *getattr(result, "eosid_warnings", ()),
+                *(str(issue) for issue in getattr(result, "runway_issues", ())),
+            ]
+        for warning in warnings:
+            self._log(f"检索未完成提示: {warning}")
 
     def _show_error(self, message: str) -> None:
         self.statusBar().showMessage("操作失败")
@@ -2515,6 +2869,9 @@ class MainWindow(QMainWindow):
             self._manual_search_worker.cancel()
         if self._faa_lookup_thread is not None:
             self._faa_lookup_thread.requestInterruption()
+            cancel = getattr(self._faa_lookup_worker, "cancel", None)
+            if callable(cancel):
+                cancel()
         self.statusBar().showMessage("正在取消后台任务，完成后将自动关闭")
         event.ignore()
 
@@ -2530,6 +2887,19 @@ class MainWindow(QMainWindow):
         if any(thread is not None and thread.isRunning() for thread in threads):
             return
         QTimer.singleShot(0, self.close)
+
+
+def _manual_search_incomplete_status(result) -> str:
+    point_results = getattr(result, "point_results", None)
+    if point_results is not None:
+        incomplete = [
+            item for item in point_results
+            if not getattr(item.search_result, "search_complete", True)
+        ]
+        return f"{len(incomplete)} 个点检索未完成，不能排除障碍物影响" if incomplete else ""
+    if not getattr(result, "search_complete", True):
+        return getattr(result, "search_status", "检索未完成，不能排除障碍物影响")
+    return ""
 
 
 def _eosid_connection_label(route) -> str:

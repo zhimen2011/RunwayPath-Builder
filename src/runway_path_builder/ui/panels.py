@@ -28,6 +28,7 @@ from PySide6.QtWidgets import (
 
 from runway_path_builder.ui.aip_runway_table import AipRunwayTable
 from runway_path_builder.ui.controls import configure_button, number_spin
+from runway_path_builder.ui.faa_batch_table import FaaBatchTable
 from runway_path_builder.ui.result_tables import ObstacleResultTable
 from runway_path_builder.ui.runway_table import RunwayTable
 
@@ -95,6 +96,9 @@ class ManualObstacleScreen:
     faa_asn_edit: QLineEdit
     faa_lookup_button: QPushButton
     faa_summary_label: QLabel
+    faa_batch_table: FaaBatchTable
+    faa_retry_button: QPushButton
+    faa_manifest_button: QPushButton
     polar_box: QGroupBox
     polar_airport_combo: QComboBox
     polar_runway_combo: QComboBox
@@ -118,6 +122,7 @@ class ManualObstacleScreen:
     eosid_table: QTableWidget
     eosid_delete_button: QPushButton
     height_box: QGroupBox
+    elevation_label: QLabel
     elevation_edit: QLineEdit
     elevation_unit_combo: QComboBox
     result_table: ObstacleResultTable
@@ -507,12 +512,20 @@ def _build_manual_obstacle_screen(owner: QWidget) -> ManualObstacleScreen:
     input_mode_combo.addItem("基准点磁方位距离", "reference_polar")
     coordinate_edit = QLineEdit()
     faa_asn_edit = QLineEdit()
-    faa_asn_edit.setPlaceholderText("例如 ASN 2026-AWP-13311-OE")
+    faa_asn_edit.setPlaceholderText("例如 2026-AWP-13311-OE 或 2026-AWP-1326 THRU 1330-NRA")
     faa_lookup_button = QPushButton("查询 FAA")
     configure_button(owner, faa_lookup_button, QStyle.StandardPixmap.SP_BrowserReload, role="primary")
     faa_summary_label = QLabel("输入 ASN 后查询 FAA OE/AAA 公开记录。")
     faa_summary_label.setWordWrap(True)
     faa_summary_label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+    faa_batch_table = FaaBatchTable()
+    faa_batch_table.setVisible(False)
+    faa_retry_button = QPushButton("重试失败 / 未查询编号")
+    faa_manifest_button = QPushButton("导出编号清单")
+    configure_button(owner, faa_retry_button, QStyle.StandardPixmap.SP_BrowserReload, role="secondary")
+    configure_button(owner, faa_manifest_button, QStyle.StandardPixmap.SP_DialogSaveButton, role="secondary")
+    faa_retry_button.setVisible(False)
+    faa_manifest_button.setVisible(False)
     polar_airport_combo = QComboBox()
     polar_airport_combo.setEditable(True)
     polar_airport_combo.setInsertPolicy(QComboBox.InsertPolicy.NoInsert)
@@ -628,6 +641,9 @@ def _build_manual_obstacle_screen(owner: QWidget) -> ManualObstacleScreen:
     faa_layout.addWidget(faa_asn_edit, 0, 1)
     faa_layout.addWidget(faa_lookup_button, 0, 2)
     faa_layout.addWidget(faa_summary_label, 1, 0, 1, 3)
+    faa_layout.addWidget(faa_batch_table, 2, 0, 1, 3)
+    faa_layout.addWidget(faa_retry_button, 3, 1)
+    faa_layout.addWidget(faa_manifest_button, 3, 2)
     faa_box.setVisible(False)
 
     polar_box = QGroupBox("跑道入口磁方位距离")
@@ -674,7 +690,8 @@ def _build_manual_obstacle_screen(owner: QWidget) -> ManualObstacleScreen:
     height_layout.setHorizontalSpacing(10)
     height_layout.setVerticalSpacing(10)
     height_layout.setColumnStretch(1, 1)
-    height_layout.addWidget(QLabel("海拔高度"), 0, 0)
+    elevation_label = QLabel("海拔高度")
+    height_layout.addWidget(elevation_label, 0, 0)
     height_layout.addWidget(elevation_edit, 0, 1)
     height_layout.addWidget(elevation_unit_combo, 0, 2)
     height_layout.addWidget(final_check_button, 1, 1, 1, 2)
@@ -773,6 +790,9 @@ def _build_manual_obstacle_screen(owner: QWidget) -> ManualObstacleScreen:
         faa_asn_edit=faa_asn_edit,
         faa_lookup_button=faa_lookup_button,
         faa_summary_label=faa_summary_label,
+        faa_batch_table=faa_batch_table,
+        faa_retry_button=faa_retry_button,
+        faa_manifest_button=faa_manifest_button,
         polar_box=polar_box,
         polar_airport_combo=polar_airport_combo,
         polar_runway_combo=polar_runway_combo,
@@ -796,6 +816,7 @@ def _build_manual_obstacle_screen(owner: QWidget) -> ManualObstacleScreen:
         eosid_table=eosid_table,
         eosid_delete_button=eosid_delete_button,
         height_box=height_box,
+        elevation_label=elevation_label,
         elevation_edit=elevation_edit,
         elevation_unit_combo=elevation_unit_combo,
         result_table=result_table,

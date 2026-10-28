@@ -15,6 +15,65 @@ from runway_path_builder.services.geometry import validate_lat_lon
 
 FAA_CASE_ENDPOINT = "https://oeaaa.faa.gov/oeaaa/services/case/{asn}"
 _ASN_PATTERN = re.compile(r"^(?P<year>\d{4})-(?P<region>[A-Z]{3})-(?P<sequence>\d+)-(?P<case_type>OE|NRA)$")
+_ASN_RANGE_PATTERN = re.compile(
+    r"^(?P<year>[0-9]{4})-(?P<region>[A-Z]{3})-"
+    r"(?P<start>[0-9]+)\s+THRU\s+(?P<end>[0-9]+)-(?P<case_type>OE|NRA)$"
+)
+MAX_FAA_BATCH_SIZE = 100
+
+
+@dataclass(frozen=True)
+class FaaAsnInput:
+    """A validated single ASN or one inclusive range of independent ASNs."""
+
+    original_input: str
+    normalized_input: str
+    asns: tuple[str, ...]
+
+
+def parse_faa_asn_input(value: str) -> FaaAsnInput:
+    """Expand an FAA THRU range without relaxing the existing single ASN API."""
+    original = str(value)
+    # Notices often wrap a single ASN/range across lines. Treat layout
+    # whitespace uniformly, without joining separate number/letter fragments.
+    normalized = re.sub(r"\s+", " ", original).strip().upper()
+    # Permit either ASN: (range) or (ASN: range); reject unbalanced wrappers.
+    normalized = re.sub(r"^ASN\s*[:：-]?\s*", "", normalized)
+    for opening, closing in (("(", ")"), ("（", "）")):
+        if normalized.startswith(opening) and normalized.endswith(closing):
+            normalized = normalized[1:-1].strip()
+            break
+    normalized = re.sub(r"^ASN\s*[:：-]?\s*", "", normalized)
+    normalized = re.sub(r"\s*-\s*", "-", normalized)
+    normalized = re.sub(r"\s+", " ", normalized)
+    match = _ASN_RANGE_PATTERN.fullmatch(normalized)
+    if match is None:
+        if (
+            len(re.findall(r"(?<![A-Z0-9])[0-9]{4}-[A-Z]{3}-[0-9]+", normalized)) > 1
+            or len(re.findall(r"\bTHRU\b", normalized)) > 1
+        ):
+            raise ValueError("检测到多个编号或范围，请一次输入一个 ASN 或一段 THRU 范围；同一范围可以换行")
+        try:
+            asn = normalize_faa_asn(normalized)
+        except ValueError as exc:
+            raise ValueError(
+                "FAA ASN 格式应为 YYYY-区域-序号-OE/NRA，"
+                "或 YYYY-区域-起号 THRU 止号-OE/NRA；请检查编号是否完整、括号是否成对"
+            ) from exc
+        return FaaAsnInput(original, asn, (asn,))
+    start, end = int(match["start"]), int(match["end"])
+    if end < start:
+        raise ValueError("FAA THRU 范围不能倒序：止号必须大于或等于起号")
+    count = end - start + 1
+    if count > MAX_FAA_BATCH_SIZE:
+        raise ValueError(f"FAA 单批最多 {MAX_FAA_BATCH_SIZE} 个编号，本次为 {count} 个，请拆分查询")
+    # Preserve explicit leading zeroes when a notice uses fixed-width numbering.
+    width = len(match["start"]) if match["start"].startswith("0") else 0
+    prefix = f'{match["year"]}-{match["region"]}-'
+    suffix = f'-{match["case_type"]}'
+    asns = tuple(f"{prefix}{sequence:0{width}d}{suffix}" for sequence in range(start, end + 1))
+    normalized = f'{prefix}{match["start"]} THRU {match["end"]}{suffix}'
+    return FaaAsnInput(original, normalized, asns)
 
 
 @dataclass(frozen=True)

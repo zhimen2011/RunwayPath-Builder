@@ -11,6 +11,7 @@ from runway_path_builder.services.eosid_route_area import (
     EosidRouteArea,
     sampled_eosid_boundaries,
     sampled_eosid_centerline,
+    sampled_eosid_polygons,
 )
 from runway_path_builder.services.runway_path_area import RunwayPathArea
 
@@ -109,13 +110,36 @@ def _area_placemarks(area: RunwayPathArea, indent: str) -> Iterable[str]:
 
 
 def _eosid_area_placemarks(area: EosidRouteArea, indent: str) -> Iterable[str]:
-    left_boundary, right_boundary = sampled_eosid_boundaries(area)
-    polygon = [*left_boundary, *reversed(right_boundary), left_boundary[0]] if left_boundary and right_boundary else []
     yield from _line_placemark("EOSID Centerline", sampled_eosid_centerline(area), CENTERLINE_COLOR, indent)
-    yield from _line_placemark("EOSID Left Boundary", left_boundary, BOUNDARY_COLOR, indent)
-    yield from _line_placemark("EOSID Right Boundary", right_boundary, BOUNDARY_COLOR, indent)
-    if polygon:
-        yield from _polygon_placemark("EOSID Path Area", polygon, POLYGON_FILL_COLOR, indent)
+    if area.uses_kml_boundary:
+        left_boundary, right_boundary = sampled_eosid_boundaries(area)
+        yield from _line_placemark("EOSID Left Boundary", left_boundary, BOUNDARY_COLOR, indent)
+        yield from _line_placemark("EOSID Right Boundary", right_boundary, BOUNDARY_COLOR, indent)
+        yield from _polygon_placemark("EOSID Path Area", area.polygon, POLYGON_FILL_COLOR, indent)
+        return
+    polygons = sampled_eosid_polygons(area)
+    if not polygons:
+        return
+    yield f"{indent}<Placemark><name>EOSID Path Area</name>"
+    yield (
+        f"{indent}  <description>中心线自动扩宽：有限航段及外侧圆角的并集，"
+        "首尾平截；重叠处内部线不表示区外。显示边界误差不超过 0.1 m，"
+        "障碍物判定使用解析几何。</description>"
+    )
+    yield f"{indent}  <Style>"
+    yield f"{indent}    <LineStyle><color>{BOUNDARY_COLOR}</color><width>2</width></LineStyle>"
+    yield f"{indent}    <PolyStyle><color>{POLYGON_FILL_COLOR}</color><fill>0</fill><outline>1</outline></PolyStyle>"
+    yield f"{indent}  </Style>"
+    yield f"{indent}  <MultiGeometry>"
+    for polygon in polygons:
+        yield f"{indent}    <Polygon><altitudeMode>clampToGround</altitudeMode>"
+        yield f"{indent}      <outerBoundaryIs><LinearRing><coordinates>"
+        for coordinate in _coordinates(polygon):
+            yield f"{indent}        {coordinate}"
+        yield f"{indent}      </coordinates></LinearRing></outerBoundaryIs>"
+        yield f"{indent}    </Polygon>"
+    yield f"{indent}  </MultiGeometry>"
+    yield f"{indent}</Placemark>"
 
 
 def _line_placemark(

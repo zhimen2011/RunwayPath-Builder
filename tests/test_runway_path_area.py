@@ -48,12 +48,12 @@ class RunwayPathAreaTest(unittest.TestCase):
 
         area = build_runway_path_area(runway, params)
 
-        self.assertEqual(len(area.centerline), 3)
+        self.assertEqual([p.distance_m for p in area.centerline], [0.0, 240.0, 500.0, 1000.0])
         self.assertEqual(len(area.left_boundary), len(area.centerline))
         self.assertEqual(len(area.right_boundary), len(area.centerline))
         self.assertAlmostEqual(area.centerline[0].lat, runway.latitude)
         self.assertAlmostEqual(area.centerline[0].lon, runway.longitude)
-        self.assertEqual([p.width_m for p in area.left_boundary], [90.0, 120.0, 120.0])
+        self.assertEqual([p.width_m for p in area.left_boundary], [90.0, 120.0, 120.0, 120.0])
         self.assertEqual(area.polygon[0], area.polygon[-1])
 
     def test_centerline_does_not_duplicate_endpoint_from_float_rounding(self):

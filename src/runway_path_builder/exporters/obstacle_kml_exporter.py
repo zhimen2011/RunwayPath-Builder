@@ -23,6 +23,19 @@ def export_obstacle_check_kml(
     output.parent.mkdir(parents=True, exist_ok=True)
     title = f"{result.airport_icao} Runway Protection Areas and Obstacles"
     base_kml = build_combined_path_areas_kml(result.areas, title)
+    diagnostics = [
+        result.completeness_status,
+        *(f"未完成校核 RWY{issue.runway_id or '未知'}：{issue.message}"
+          for issue in result.skipped_runways),
+        *(f"障碍物输入第 {issue.source_row} 行：{issue.message}" for issue in result.input_issues),
+        *(f"导航数据提示：{message}" for message in result.data_warnings),
+    ]
+    base_kml = base_kml.replace(
+        f"    <name>{escape(title)}</name>",
+        f"    <name>{escape(title)}</name>\n"
+        f"    <description>{escape(chr(10).join(diagnostics))}</description>",
+        1,
+    )
     closing = "  </Document>\n</kml>\n"
     if closing not in base_kml:
         raise RuntimeError("无法向保护区 KML 写入障碍物图层")
@@ -147,6 +160,11 @@ def _obstacle_placemark(
         f"海拔高度: {record.elevation_m:.2f} m",
         f"WGS84: {obstacle.latitude:.8f}, {obstacle.longitude:.8f}",
     ]
+    incomplete_geometry = bool(result.skipped_runways) or not result.areas
+    if not result.check_complete:
+        lines.append(result.completeness_status)
+    if incomplete_geometry:
+        lines.append("存在未完成校核的跑道，不能据此排除其影响")
     if result.arp_reference is not None:
         lines.append(
             "手工基准点: "
@@ -159,7 +177,7 @@ def _obstacle_placemark(
     if intrusion_checks:
         classification = "intrusion"
         style = "#intrudingObstacle"
-    elif review_checks:
+    elif review_checks or incomplete_geometry:
         classification = "manual_review"
         style = "#manualReviewObstacle"
     elif horizontal_checks:
@@ -183,7 +201,7 @@ def _obstacle_placemark(
                 f"最终判定 {check.final_status}"
                 f"{_format_review_note(check)}"
             )
-    else:
+    elif not incomplete_geometry:
         lines.append("当前保护区参数下未进入任何跑道的水平保护区")
 
     name = (f"{record.identifier} {record.name}").strip() or "未命名障碍物"

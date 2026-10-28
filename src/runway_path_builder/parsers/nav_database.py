@@ -12,6 +12,9 @@ from runway_path_builder.parsers.nav_records import (
     RunwayRecord,
 )
 from runway_path_builder.parsers.sqlite_nav_parser import SQLiteNavParser
+from runway_path_builder.parsers.nav_diagnostics import (
+    NavQueryContext, NearbyAirportQuery, NavDiagnosticIndex, NavDatabaseChangedError,
+)
 from runway_path_builder.utils.validation import require_existing_file
 
 
@@ -47,15 +50,30 @@ class NavDatabaseParser(Protocol):
     def get_departure_runway_context(self, icao: str, runway_id: str) -> DepartureRunwayContext:
         ...
 
+    def query_nearby_airports(
+        self, latitude: float, longitude: float, radius_m: float,
+    ) -> NearbyAirportQuery:
+        ...
 
-def create_nav_parser(nav_db_path: str | Path) -> NavDatabaseParser:
+    def diagnostic_index(self) -> NavDiagnosticIndex:
+        ...
+
+    def diagnostic_is_resolved(self, issue) -> bool:
+        ...
+
+
+def create_nav_parser(
+    nav_db_path: str | Path, *, query_context: NavQueryContext | None = None,
+) -> NavDatabaseParser:
     """Create a parser for a supported navigation database file."""
+    query_context = query_context or NavQueryContext()
+    query_context.validate(nav_db_path)
     path = require_existing_file(nav_db_path, "导航数据库")
     suffix = path.suffix.lower()
     if suffix in {".sqlite", ".db"}:
-        return SQLiteNavParser(path)
+        return SQLiteNavParser(path, query_context=query_context)
     if suffix == ".csv":
-        return CsvNavParser(path)
+        return CsvNavParser(path, query_context=query_context)
     raise ValueError(f"暂不支持的导航数据库格式: {path.suffix or '无扩展名'}；支持 .sqlite、.db、.csv")
 
 

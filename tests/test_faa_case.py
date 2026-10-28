@@ -15,6 +15,7 @@ from runway_path_builder.parsers.faa_case import (
     faa_case_url,
     format_faa_dms,
     normalize_faa_asn,
+    parse_faa_asn_input,
     parse_faa_case_xml,
 )
 from runway_path_builder.services.obstacle_check import (
@@ -35,6 +36,90 @@ SAMPLE_XML = b"""<?xml version=\"1.0\" encoding=\"UTF-8\"?>
 
 
 class FaaCaseTests(unittest.TestCase):
+    def test_expands_inclusive_thru_examples(self):
+        first = parse_faa_asn_input("(2026-AWP-1326 THRU 1330-NRA)")
+        second = parse_faa_asn_input("（2026- AWP-1961 THRU 1978-NRA）")
+        self.assertEqual(len(first.asns), 5)
+        self.assertEqual(first.asns[0], "2026-AWP-1326-NRA")
+        self.assertEqual(first.asns[-1], "2026-AWP-1330-NRA")
+        self.assertEqual(len(second.asns), 18)
+        self.assertEqual(second.normalized_input, "2026-AWP-1961 THRU 1978-NRA")
+
+    def test_range_accepts_prefix_case_and_hyphen_spaces(self):
+        parsed = parse_faa_asn_input(" ASN： （2026 - awp - 1326 thru 1330 - nra） ")
+        self.assertEqual(len(parsed.asns), 5)
+        self.assertEqual(parsed.normalized_input, "2026-AWP-1326 THRU 1330-NRA")
+        single = parse_faa_asn_input("(asn: 2026 - awp - 1326 - nra)")
+        self.assertEqual(single.asns, ("2026-AWP-1326-NRA",))
+
+    def test_range_preserves_original_input_and_supports_single_member(self):
+        original = " （2026-AWP-1326 THRU 1326-NRA） "
+        parsed = parse_faa_asn_input(original)
+        self.assertEqual(parsed.original_input, original)
+        self.assertEqual(parsed.asns, ("2026-AWP-1326-NRA",))
+
+    def test_notice_layout_whitespace_does_not_split_one_range(self):
+        expected = tuple(f"2026-AWP-{number}-NRA" for number in range(1340, 1348))
+        for whitespace in ("\n", "\r\n", "\r", "\t", "  ", "\u00a0", "\u3000", "\u2028", "\u2029"):
+            for value in (
+                f"2026-{whitespace}AWP-1340 THRU 1347-NRA",
+                f"（{whitespace}2026-{whitespace}AWP-1340{whitespace}THRU{whitespace}1347-NRA{whitespace}）",
+                f" ASN:{whitespace}(2026 -{whitespace}awp - 1340 thru 1347 - nra) ",
+            ):
+                with self.subTest(value=value):
+                    parsed = parse_faa_asn_input(value)
+                    self.assertEqual(parsed.asns, expected)
+                    self.assertEqual(parsed.normalized_input, "2026-AWP-1340 THRU 1347-NRA")
+                    self.assertEqual(parsed.original_input, value)
+
+    def test_single_asn_accepts_notice_line_wrapping(self):
+        original = "(ASN:\r\n2026-\n AWP -\t1340-\r\nNRA)"
+        parsed = parse_faa_asn_input(original)
+        self.assertEqual(parsed.asns, ("2026-AWP-1340-NRA",))
+        self.assertEqual(parsed.original_input, original)
+
+    def test_notice_whitespace_does_not_join_number_or_letter_fragments(self):
+        for value in (
+            "20\n26-AWP-1340 THRU 1347-NRA",
+            "2026-A\nWP-1340 THRU 1347-NRA",
+            "2026-AWP-13\n40 THRU 1347-NRA",
+            "2026-AWP-1340 TH\nRU 1347-NRA",
+            "(2026-\nAWP-1340 THRU 1347-NRA",
+            "NOTAM OBST\n2026-AWP-1340 THRU 1347-NRA",
+        ):
+            with self.subTest(value=value), self.assertRaisesRegex(ValueError, "格式"):
+                parse_faa_asn_input(value)
+
+    def test_multiple_entries_remain_rejected_after_whitespace_normalization(self):
+        for value in (
+            "2026-AWP-1340-NRA\r\n2026-AWP-1347-NRA",
+            "2026-AWP-1340 THRU 1347-NRA\n2026-AWP-1350 THRU 1352-NRA",
+            "2026-AWP-1340 THRU 1347\nTHRU 1352-NRA",
+        ):
+            with self.subTest(value=value), self.assertRaisesRegex(ValueError, "多个编号或范围"):
+                parse_faa_asn_input(value)
+
+    def test_range_rejects_reverse_and_over_limit(self):
+        with self.assertRaisesRegex(ValueError, "不能倒序"):
+            parse_faa_asn_input("2026-AWP-1330 THRU 1326-NRA")
+        with self.assertRaisesRegex(ValueError, "最多 100.*101"):
+            parse_faa_asn_input("2026-AWP-1326 THRU 1426-NRA")
+        self.assertEqual(len(parse_faa_asn_input("2026-AWP-1326 THRU 1425-NRA").asns), 100)
+
+    def test_range_does_not_guess_partial_or_multiple_inputs(self):
+        for value in (
+            "2026-AWP-1326 THRU 1330",
+            "2026-AWP-1326 THRU 1330-NRA and 2026-AWP-1331-NRA",
+            "2026-AWP-1326 THRU 1330 THRU 1333-NRA",
+            "(2026-AWP-1326 THRU 1330-NRA",
+            "2026-AWP-1326-NRA\n2026-AWP-1330-NRA",
+            "2026-AWP-1326 THRU 2026-AWP-1330-NRA",
+        ):
+            with self.subTest(value=value), self.assertRaises(ValueError):
+                parse_faa_asn_input(value)
+        with self.assertRaises(ValueError):
+            normalize_faa_asn("2026-AWP-1326 THRU 1330-NRA")
+
     def test_normalizes_asn_prefix_and_builds_official_url(self):
         asn = normalize_faa_asn("  asn: 2026-awp-13311-oe ")
         self.assertEqual(asn, "2026-AWP-13311-OE")

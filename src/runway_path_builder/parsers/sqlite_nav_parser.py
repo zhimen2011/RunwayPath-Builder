@@ -18,6 +18,10 @@ from runway_path_builder.parsers.nav_records import (
     DepartureRunwayContext,
     RunwayRecord,
 )
+from runway_path_builder.parsers.nav_diagnostics import (
+    NavDiagnosticIndex, NavRunwayLocation, NearbyAirportQuery,
+    NavQueryContext, diagnostic_from_issue,
+)
 from runway_path_builder.utils.validation import (
     normalize_airport_icao,
     normalize_runway_id,
@@ -25,7 +29,7 @@ from runway_path_builder.utils.validation import (
     require_existing_file,
 )
 from runway_path_builder.utils.units import feet_to_meters
-from runway_path_builder.services.geometry import haversine_m, validate_lat_lon
+from runway_path_builder.services.geometry import EARTH_RADIUS_M, haversine_m, validate_lat_lon
 
 
 @dataclass(frozen=True)
@@ -37,15 +41,23 @@ class SQLiteNavParseIssue:
     error_code: str = "NAV_ROW_INVALID"
     airport_icao: str = ""
     runway_id: str = ""
+    latitude: float | None = None
+    longitude: float | None = None
 
 
 class SQLiteNavParser:
     """Read airport and runway information from a Jeppesen-style SQLite DB."""
 
-    def __init__(self, db_path: str | Path):
+    def __init__(self, db_path: str | Path, *, query_context: NavQueryContext | None = None):
         self.db_path = require_existing_file(db_path, "SQLite 导航数据库")
         self._conn: sqlite3.Connection | None = None
         self._issues: list[SQLiteNavParseIssue] = []
+        self._query_context = query_context
+        self._diagnostic_index: NavDiagnosticIndex | None = None
+        self._magnetic_variation_overrides: dict[str, float] = {}
+        self._runway_overrides: dict[tuple[str, str], dict[str, float]] = {}
+        self._diagnostic_resolution: dict[object, bool] = {}
+        self.data_warnings: list[str] = []
 
     def __enter__(self) -> "SQLiteNavParser":
         self.connect()
@@ -53,11 +65,17 @@ class SQLiteNavParser:
 
     def __exit__(self, exc_type: Any, exc_val: Any, exc_tb: Any) -> None:
         self.close()
+        if exc_type is None and self._query_context is not None:
+            self._query_context.validate(self.db_path)
 
     def connect(self) -> None:
         """Open the SQLite database connection."""
         if self._conn is None:
-            self._conn = sqlite3.connect(self.db_path)
+            if self._query_context is not None:
+                self._query_context.validate(self.db_path)
+            self._conn = sqlite3.connect(
+                self.db_path.resolve().as_uri() + "?mode=ro", uri=True,
+            )
             self._conn.row_factory = sqlite3.Row
 
     def close(self) -> None:
@@ -85,13 +103,10 @@ class SQLiteNavParser:
         if row is None:
             raise LookupError(f"导航数据库中未找到机场: {normalized_icao}")
 
-        return AirportRecord(
-            icao=str(row["identifier"]).upper(),
-            latitude=_required_float(row, "latitude", "机场纬度"),
-            longitude=_required_float(row, "longitude", "机场经度"),
-            elevation=feet_to_meters(_optional_float(row, "elevation")),
-            magnetic_variation=_optional_float(row, "magnetic_variation"),
-        )
+        values = dict(row)
+        if normalized_icao in self._magnetic_variation_overrides:
+            values["magnetic_variation"] = self._magnetic_variation_overrides[normalized_icao]
+        return _airport_from_row(values)
 
     def get_runway(self, icao: str, runway_id: str) -> RunwayRecord:
         """Read one runway threshold by airport ICAO and runway ID."""
@@ -125,7 +140,9 @@ class SQLiteNavParser:
         raw_identifier = row["identifier"] if "identifier" in row.keys() else None
         try:
             runway_id = normalize_runway_id(raw_identifier)
-            return _runway_from_row(airport_icao, row, runway_id)
+            values = dict(row)
+            values.update(self._runway_overrides.get((airport_icao, runway_id), {}))
+            return _runway_from_row(airport_icao, values, runway_id)
         except (TypeError, ValueError) as exc:
             issue = SQLiteNavParseIssue(
                 table="runway",
@@ -135,6 +152,8 @@ class SQLiteNavParser:
                 error_code="RUNWAY_INVALID",
                 airport_icao=airport_icao,
                 runway_id="" if raw_identifier is None else str(raw_identifier),
+                latitude=_valid_coordinates(row)[0],
+                longitude=_valid_coordinates(row)[1],
             )
             if issue not in self._issues:
                 self._issues.append(issue)
@@ -158,18 +177,31 @@ class SQLiteNavParser:
         longitude: float,
         radius_m: float,
     ) -> list[str]:
-        """Return airports with at least one runway end within the given radius."""
+        """Compatibility wrapper; new callers should retain query diagnostics."""
+        return list(self.query_nearby_airports(latitude, longitude, radius_m).airport_icaos)
+
+    def query_nearby_airports(
+        self, latitude: float, longitude: float, radius_m: float,
+    ) -> NearbyAirportQuery:
+        """Return candidates and all damaged records that cannot be excluded."""
         validate_lat_lon(float(latitude), float(longitude))
         radius = float(radius_m)
         if not math.isfinite(radius) or radius < 0.0:
             raise ValueError("跑道端点搜索半径必须是大于或等于 0 的有效数字")
 
-        latitude_delta = radius / 110_574.0
+        latitude = float(latitude)
+        longitude = float(longitude)
+        angular_radius = min(math.pi, radius / EARTH_RADIUS_M)
+        # Expand by a numerical rounding margin; the exact distance filters below.
+        latitude_delta = math.degrees(angular_radius) + 1e-10
         latitude_min = max(-90.0, latitude - latitude_delta)
         latitude_max = min(90.0, latitude + latitude_delta)
-        poleward_latitude = max(abs(latitude_min), abs(latitude_max))
-        longitude_scale = max(111_320.0 * abs(math.cos(math.radians(poleward_latitude))), 1.0)
-        longitude_delta = radius / longitude_scale
+        if latitude_min <= -90.0 or latitude_max >= 90.0:
+            longitude_delta = 180.0
+        else:
+            longitude_delta = math.degrees(math.asin(min(
+                1.0, math.sin(angular_radius) / math.cos(math.radians(latitude))
+            ))) + 1e-10
         longitude_min = longitude - longitude_delta
         longitude_max = longitude + longitude_delta
 
@@ -187,13 +219,116 @@ class SQLiteNavParser:
             """,
             (latitude_min, latitude_max, *longitude_params),
         ).fetchall()
-        airport_icaos = {
-            str(row["identifier"]).strip().upper()
-            for row in rows
-            if haversine_m(latitude, longitude, float(row["latitude"]), float(row["longitude"]))
-            <= radius
-        }
-        return sorted(airport_icaos)
+        airport_icaos: set[str] = set()
+        for row in rows:
+            lat, lon = _valid_coordinates(row)
+            if lat is not None and lon is not None and haversine_m(latitude, longitude, lat, lon) <= radius:
+                try:
+                    airport_icaos.add(normalize_airport_icao(row["identifier"]))
+                except ValueError:
+                    pass
+        index = self.diagnostic_index()
+        return NearbyAirportQuery(
+            tuple(sorted(airport_icaos)),
+            index.relevant_diagnostics(latitude, longitude, radius, airport_icaos),
+        )
+
+    def diagnostic_index(self) -> NavDiagnosticIndex:
+        if self._diagnostic_index is None:
+            if self._query_context is None:
+                self._diagnostic_index = self._build_diagnostic_index()
+            else:
+                self._diagnostic_index = self._query_context.cached(
+                    self.db_path, "diagnostics", self._build_diagnostic_index
+                )
+        return self._diagnostic_index
+
+    def _build_diagnostic_index(self) -> NavDiagnosticIndex:
+        locations: list[NavRunwayLocation] = []
+        for row in self.conn.execute("SELECT * FROM airport").fetchall():
+            raw_icao = str(row["identifier"] or "").strip().upper()
+            try:
+                _airport_from_row(row)
+            except (LookupError, TypeError, ValueError) as exc:
+                lat, lon = _valid_coordinates(row)
+                issue = SQLiteNavParseIssue(
+                    "airport", int(row["airport_id"]), str(exc),
+                    tuple(str(row[key] or "") for key in row.keys()),
+                    "AIRPORT_INVALID", raw_icao, "", lat, lon,
+                )
+                if issue not in self._issues:
+                    self._issues.append(issue)
+        rows = self.conn.execute(
+            "SELECT r.*, a.identifier AS airport_identifier FROM runway AS r "
+            "LEFT JOIN airport AS a ON a.airport_id = r.airport_id"
+        ).fetchall()
+        for row in rows:
+            icao = str(row["airport_identifier"] or "").strip().upper()
+            lat, lon = _valid_coordinates(row)
+            locations.append(NavRunwayLocation(icao, str(row["identifier"] or ""), lat, lon))
+            parsed = self._parse_runway_row(icao, row)
+            if not icao and parsed is not None:
+                self._issues.append(SQLiteNavParseIssue(
+                    "runway", int(row["runway_id"]), "跑道关联的机场记录缺失",
+                    (), "AIRPORT_MISSING", "", parsed.runway_id, lat, lon,
+                ))
+        return NavDiagnosticIndex(
+            tuple(diagnostic_from_issue(issue) for issue in self._issues),
+            tuple(locations),
+        )
+
+    def configure_overrides(
+        self, airport_icao: str, *, magnetic_variation=None,
+        runway_magnetic_bearings=None, der_elevations=None,
+    ) -> None:
+        """Apply only explicitly supplied AIP replacements to raw fields."""
+        icao = normalize_airport_icao(airport_icao)
+        original_issues = self.diagnostic_index().diagnostics
+        if magnetic_variation is not None:
+            self._magnetic_variation_overrides[icao] = float(magnetic_variation)
+        airport_magvar = magnetic_variation
+        if airport_magvar is None:
+            airport_magvar = self.get_airport(icao).magnetic_variation
+        for runway, bearing in (runway_magnetic_bearings or {}).items():
+            if airport_magvar is not None:
+                key = (icao, normalize_runway_id(runway))
+                self._runway_overrides.setdefault(key, {})["bearing"] = (float(bearing) + airport_magvar) % 360
+        for departure, elevation in (der_elevations or {}).items():
+            key = (icao, opposite_runway_id(departure))
+            self._runway_overrides.setdefault(key, {})["elevation"] = float(elevation)
+        self.data_warnings = [issue.description for issue in original_issues if issue.airport_icao == icao]
+        self._diagnostic_resolution.clear()
+
+    def diagnostic_is_resolved(self, issue) -> bool:
+        """Revalidate the actual failed row, never a different row with its ID."""
+        if issue in self._diagnostic_resolution:
+            return self._diagnostic_resolution[issue]
+        resolved = False
+        try:
+            if issue.table == "runway":
+                row = self.conn.execute(
+                    "SELECT * FROM runway WHERE runway_id = ?", (issue.line_number,),
+                ).fetchone()
+                if row is not None:
+                    values = dict(row)
+                    runway_id = normalize_runway_id(values["identifier"])
+                    values.update(self._runway_overrides.get((issue.airport_icao, runway_id), {}))
+                    _runway_from_row(issue.airport_icao, values, runway_id)
+                    resolved = True
+            elif issue.table == "airport":
+                row = self.conn.execute(
+                    "SELECT * FROM airport WHERE airport_id = ?", (issue.line_number,),
+                ).fetchone()
+                if row is not None:
+                    values = dict(row)
+                    if issue.airport_icao in self._magnetic_variation_overrides:
+                        values["magnetic_variation"] = self._magnetic_variation_overrides[issue.airport_icao]
+                    _airport_from_row(values)
+                    resolved = True
+        except (KeyError, TypeError, ValueError):
+            resolved = False
+        self._diagnostic_resolution[issue] = resolved
+        return resolved
 
     def get_departure_runway_context(self, icao: str, runway_id: str) -> DepartureRunwayContext:
         """Read departure runway plus the reciprocal runway used as DER.
@@ -256,11 +391,10 @@ class SQLiteNavParser:
                     w.latitude,
                     w.longitude
                 FROM v_sid_legs AS v
-                JOIN waypoint AS w ON w.waypoint_id = v.fix_id
+                LEFT JOIN waypoint AS w ON w.waypoint_id = v.fix_id
                 WHERE UPPER(v.airport_identifier) = ?
                   AND v.route_identifier IS NOT NULL
                   AND v.fix_identifier IS NOT NULL
-                  AND v.fix_id IS NOT NULL
                 """,
                 (normalize_airport_icao(airport_icao),),
             ).fetchall()
@@ -332,6 +466,28 @@ def _required_float(row: sqlite3.Row, key: str, label: str) -> float:
     return value
 
 
+def _valid_coordinates(row) -> tuple[float | None, float | None]:
+    try:
+        latitude = float(row["latitude"])
+        longitude = float(row["longitude"])
+        validate_lat_lon(latitude, longitude)
+        return latitude, longitude
+    except (TypeError, ValueError, KeyError, IndexError):
+        return None, None
+
+
+def _airport_from_row(row) -> AirportRecord:
+    icao = normalize_airport_icao(row["identifier"])
+    latitude = _required_float(row, "latitude", "机场纬度")
+    longitude = _required_float(row, "longitude", "机场经度")
+    validate_lat_lon(latitude, longitude)
+    return AirportRecord(
+        icao, latitude, longitude,
+        feet_to_meters(_optional_float(row, "elevation")),
+        _optional_float(row, "magnetic_variation"),
+    )
+
+
 def _longitude_range_clause(minimum: float, maximum: float) -> tuple[str, tuple[float, ...]]:
     if minimum < -180.0:
         return "(r.longitude >= ? OR r.longitude <= ?)", (minimum + 360.0, maximum)
@@ -353,11 +509,14 @@ def _der_candidate_identifiers(runway_id: str) -> set[str]:
 
 def _runway_from_row(airport_icao: str, row: sqlite3.Row, runway_id: str) -> RunwayRecord:
     elevation_ft = _optional_float(row, "elevation")
+    latitude = _required_float(row, "latitude", "跑道纬度")
+    longitude = _required_float(row, "longitude", "跑道经度")
+    validate_lat_lon(latitude, longitude)
     return RunwayRecord(
         airport_icao=airport_icao,
         runway_id=runway_id,
-        latitude=_required_float(row, "latitude", "跑道纬度"),
-        longitude=_required_float(row, "longitude", "跑道经度"),
+        latitude=latitude,
+        longitude=longitude,
         bearing=_required_float(row, "bearing", "跑道真方位"),
         length_m=_optional_float(row, "length"),
         elevation_m=feet_to_meters(elevation_ft),

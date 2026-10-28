@@ -7,9 +7,20 @@ import re
 from dataclasses import dataclass
 
 
-_NUMBER = r"[-+]?\d+(?:\.\d+)?"
-_DISTANCE_UNIT = r"(?:M|METER|METERS|METRE|METRES)?"
-_BEARING_UNIT = r"(?:DEG|DEGS|DEGREE|DEGREES)?"
+_NUMBER = r"[-+]?(?:\d+(?:\.\d*)?|\.\d+)"
+_DISTANCE_UNIT = r"(?:METERS?|METRES?|M|米)?"
+_BEARING_UNIT = r"(?:DEGREES?|DEGS?|°|度)?"
+_DISTANCE_LABEL = r"DIST(?:ANCE)?\.?\s*"
+_BEARING_LABEL = r"MAG(?:NETIC)?\.?\s*(?:(?:BRG|BEARING)\.?\s*)?"
+_FIELD_SEPARATOR = r"\s*(?:[,;/]\s*)?"
+_RUNWAY_TAIL = re.compile(
+    r"\s+FROM\s+RWY\s+(?:0?[1-9]|[12]\d|3[0-6])[LRC]?\s+THR\.?\s*$",
+    re.IGNORECASE,
+)
+_UNSUPPORTED_DISTANCE_UNIT = re.compile(
+    r"(?<![A-Z])(?:KM|NM|FT|KILOMET(?:ER|RE)S?|NAUTICAL\s+MILES?|FEET|FOOT)(?![A-Z])",
+    re.IGNORECASE,
+)
 
 
 @dataclass(frozen=True)
@@ -78,63 +89,62 @@ def _parse_number_column(text: str, label: str) -> list[tuple[int, float]]:
         line = raw_line.strip()
         if not line:
             continue
-        numbers = re.findall(_NUMBER, line)
-        if len(numbers) != 1:
-            raise ValueError(f"{label}第 {line_number} 行请只输入一个数字")
-        try:
-            rows.append((line_number, float(numbers[0])))
-        except ValueError as exc:
-            raise ValueError(f"{label}第 {line_number} 行不是有效数字") from exc
+        _reject_unsupported_units(line, line_number)
+        unit = _BEARING_UNIT if label == "磁方位" else _DISTANCE_UNIT
+        match = re.fullmatch(rf"(?P<number>{_NUMBER})\s*{unit}", line, re.IGNORECASE)
+        if match is None:
+            raise ValueError(f"{label}第 {line_number} 行格式无效，请输入完整数字及对应的度或米单位")
+        number = float(match.group("number"))
+        if label == "磁方位":
+            if not math.isfinite(number) or not 0.0 <= number <= 360.0:
+                raise ValueError(f"磁方位第 {line_number} 行必须在 0 到 360 度之间")
+        elif not math.isfinite(number) or number < 0.0:
+            raise ValueError(f"距离第 {line_number} 行必须是大于或等于 0 的有效数字")
+        rows.append((line_number, number))
     return rows
 
 
 def _parse_keyword_pairs(line: str, line_number: int) -> list[ManualRunwayPolarInput]:
-    entries: list[tuple[tuple[int, int], ManualRunwayPolarInput]] = []
-    occupied: list[tuple[int, int]] = []
-
+    if not re.search(r"\b(?:DIST(?:ANCE)?|MAG(?:NETIC)?)\b", line, re.IGNORECASE):
+        return []
+    _reject_unsupported_units(line, line_number)
+    distance = rf"{_DISTANCE_LABEL}(?P<distance>{_NUMBER})\s*{_DISTANCE_UNIT}"
+    bearing = rf"{_BEARING_LABEL}(?P<bearing>{_NUMBER})\s*{_BEARING_UNIT}"
     patterns = (
-        re.compile(
-            rf"\bDIST(?:ANCE)?\.?\s*(?P<distance>{_NUMBER})\s*{_DISTANCE_UNIT}\b"
-            rf".{{0,80}}?\bMAG(?:NETIC)?\.?\s*(?:BRG|BEARING)?\.?\s*"
-            rf"(?P<bearing>{_NUMBER})\s*{_BEARING_UNIT}\b",
-            re.IGNORECASE,
-        ),
-        re.compile(
-            rf"\bMAG(?:NETIC)?\.?\s*(?:BRG|BEARING)?\.?\s*(?P<bearing>{_NUMBER})\s*"
-            rf"{_BEARING_UNIT}\b.{{0,80}}?\bDIST(?:ANCE)?\.?\s*"
-            rf"(?P<distance>{_NUMBER})\s*{_DISTANCE_UNIT}\b",
-            re.IGNORECASE,
-        ),
+        rf"{distance}{_FIELD_SEPARATOR}{bearing}",
+        rf"{bearing}{_FIELD_SEPARATOR}{distance}",
     )
-    for pattern in patterns:
-        for match in pattern.finditer(line):
-            span = match.span()
-            if any(_spans_overlap(span, existing) for existing in occupied):
-                continue
-            entries.append(
-                (
-                    span,
-                    _make_entry(
-                        match.group("bearing"),
-                        match.group("distance"),
-                        line_number,
-                        line,
-                    ),
-                )
+    content = _RUNWAY_TAIL.sub("", line)
+    entries: list[ManualRunwayPolarInput] = []
+    for pair in re.split(r"\s+\bAND\b\s+", content, flags=re.IGNORECASE):
+        match = next(
+            (match for pattern in patterns
+             if (match := re.fullmatch(pattern, pair.strip(), re.IGNORECASE)) is not None),
+            None,
+        )
+        if match is None:
+            raise ValueError(
+                f"第 {line_number} 行通告磁方位/距离格式不完整或含有无法识别的内容，整行未导入"
             )
-            occupied.append(span)
-    entries.sort(key=lambda item: item[0][0])
-    return [entry for _, entry in entries]
+        entries.append(_make_entry(
+            match.group("bearing"), match.group("distance"), line_number, line,
+        ))
+    return entries
 
 
 def _parse_simple_pair(line: str, line_number: int) -> ManualRunwayPolarInput:
-    normalized = re.sub(r"[,;/]+", " ", line)
-    numbers = re.findall(_NUMBER, normalized)
-    if len(numbers) != 2:
+    _reject_unsupported_units(line, line_number)
+    match = re.fullmatch(
+        rf"(?P<bearing>{_NUMBER})\s*{_BEARING_UNIT}"
+        rf"(?:\s*[,;/]\s*|\s+)"
+        rf"(?P<distance>{_NUMBER})\s*{_DISTANCE_UNIT}",
+        line, re.IGNORECASE,
+    )
+    if match is None:
         raise ValueError(
             f"第 {line_number} 行未识别出一组磁方位和距离，请使用“92 527”或“DIST 527M, MAG BRG 92 DEG”"
         )
-    return _make_entry(numbers[0], numbers[1], line_number, line)
+    return _make_entry(match.group("bearing"), match.group("distance"), line_number, line)
 
 
 def _make_entry(
@@ -162,5 +172,6 @@ def _make_entry(
     )
 
 
-def _spans_overlap(left: tuple[int, int], right: tuple[int, int]) -> bool:
-    return left[0] < right[1] and right[0] < left[1]
+def _reject_unsupported_units(line: str, line_number: int) -> None:
+    if _UNSUPPORTED_DISTANCE_UNIT.search(line):
+        raise ValueError(f"第 {line_number} 行距离只支持米（M），请先将 KM/NM/FT 等单位换算为米")

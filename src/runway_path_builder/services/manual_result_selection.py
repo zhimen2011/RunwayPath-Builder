@@ -5,6 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass, replace
 from typing import Iterable
 
+from runway_path_builder.services.faa_batch import FaaBatchResult
 from runway_path_builder.services.obstacle_check import (
     ManualReferencePolarFtBatchResult,
     ManualReferencePolarFtPointResult,
@@ -17,6 +18,7 @@ from runway_path_builder.services.obstacle_check import (
 NEARBY_MANUAL_FT_KIND = "nearby_manual_ft"
 RUNWAY_POLAR_FT_KIND = "runway_polar_ft"
 REFERENCE_POLAR_FT_KIND = "reference_polar_ft"
+FAA_BATCH_FT_KIND = "faa_batch_ft"
 MATCHES_COLLECTION = "matches"
 MANUAL_REVIEWS_COLLECTION = "manual_reviews"
 
@@ -35,6 +37,7 @@ ManualFinalResult = (
     NearbyAirportManualFtSearchResult
     | ManualRunwayPolarFtBatchResult
     | ManualReferencePolarFtBatchResult
+    | FaaBatchResult
 )
 
 
@@ -43,11 +46,49 @@ def filter_manual_final_result(
     refs: Iterable[ManualResultSelectionRef],
 ) -> ManualFinalResult:
     """Return a copy of a final result containing only selected hits/reviews."""
+    if isinstance(result, FaaBatchResult):
+        return filter_faa_batch_result(result, refs)
     if isinstance(result, ManualRunwayPolarFtBatchResult):
         return filter_manual_runway_polar_ft_result(result, refs)
     if isinstance(result, ManualReferencePolarFtBatchResult):
         return filter_manual_reference_polar_ft_result(result, refs)
     return filter_manual_ft_result(result, refs)
+
+
+def filter_faa_batch_result(
+    result: FaaBatchResult,
+    refs: Iterable[ManualResultSelectionRef],
+) -> FaaBatchResult:
+    """Select FAA detail rows while preserving the complete batch audit trail."""
+    selected = set()
+    for ref in refs:
+        if (
+            ref.result_kind != FAA_BATCH_FT_KIND
+            or ref.point_index is None
+            or not 0 <= ref.point_index < len(result.items)
+            or ref.collection not in (MATCHES_COLLECTION, MANUAL_REVIEWS_COLLECTION)
+        ):
+            continue
+        item = result.items[ref.point_index]
+        if item.final_result is None:
+            continue
+        rows = getattr(item.final_result, ref.collection)
+        if 0 <= ref.index < len(rows):
+            selected.add((item.asn, ref.collection, ref.index))
+    # Keep original batch ordering, independent of table sorting or click order.
+    selection = tuple(
+        (item.asn, collection, index)
+        for item in result.items
+        if item.final_result is not None
+        for collection in (MATCHES_COLLECTION, MANUAL_REVIEWS_COLLECTION)
+        for index in range(len(getattr(item.final_result, collection)))
+        if (item.asn, collection, index) in selected
+        and (
+            result.export_selection is None
+            or (item.asn, collection, index) in result.export_selection
+        )
+    )
+    return replace(result, export_selection=selection)
 
 
 def filter_manual_ft_result(

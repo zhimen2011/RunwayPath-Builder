@@ -87,25 +87,14 @@ def destination_point(lat: float, lon: float, bearing: float, distance_m: float)
     validate_lat_lon(lat, lon)
     bearing_rad = math.radians(normalize_bearing(bearing))
     distance = float(distance_m)
-    if distance < 0:
-        raise ValueError(f"距离不能小于 0: {distance_m}")
-
-    angular_distance = distance / EARTH_RADIUS_M
-    phi1 = math.radians(lat)
-    lambda1 = math.radians(lon)
-
-    sin_phi2 = (
-        math.sin(phi1) * math.cos(angular_distance)
-        + math.cos(phi1) * math.sin(angular_distance) * math.cos(bearing_rad)
-    )
-    phi2 = math.asin(max(-1.0, min(1.0, sin_phi2)))
-    lambda2 = lambda1 + math.atan2(
-        math.sin(bearing_rad) * math.sin(angular_distance) * math.cos(phi1),
-        math.cos(angular_distance) - math.sin(phi1) * math.sin(phi2),
-    )
-
-    lon2 = ((math.degrees(lambda2) + 540.0) % 360.0) - 180.0
-    return GeoPoint(lat=math.degrees(phi2), lon=lon2, distance_m=distance)
+    if not math.isfinite(distance) or distance < 0:
+        raise ValueError(f"距离必须是大于或等于 0 的有效数字: {distance_m}")
+    point, _ = _great_circle_frame(lat, lon, bearing_rad, distance)
+    # atan2 retains small horizontal components near a pole, unlike asin(z),
+    # which can round an interval of nearby coordinates to exactly 90 degrees.
+    latitude = math.degrees(math.atan2(point[2], math.hypot(point[0], point[1])))
+    longitude = ((math.degrees(math.atan2(point[1], point[0])) + 540.0) % 360.0) - 180.0
+    return GeoPoint(lat=latitude, lon=longitude, distance_m=distance)
 
 
 def offset_point(center: GeoPoint, track_bearing: float, offset_m: float) -> GeoPoint:
@@ -117,6 +106,60 @@ def offset_point(center: GeoPoint, track_bearing: float, offset_m: float) -> Geo
         alt_m=center.alt_m,
         distance_m=center.distance_m,
     )
+
+
+def track_bearing_at(start: GeoPoint, initial_bearing: float, distance_m: float) -> float:
+    """Return the local forward tangent of a great-circle track.
+
+    The initial compass bearing changes along a great circle. Rotating the
+    start vector and tangent avoids estimating that change from nearby points,
+    which loses precision at short distances and near the poles.
+    """
+    validate_lat_lon(start.lat, start.lon)
+    bearing = math.radians(normalize_bearing(initial_bearing))
+    distance = float(distance_m)
+    if not math.isfinite(distance) or distance < 0.0:
+        raise ValueError(f"距离必须是大于或等于 0 的有效数字: {distance_m}")
+    point, forward = _great_circle_frame(start.lat, start.lon, bearing, distance)
+    local_lon = math.atan2(point[1], point[0])
+    local_lat = math.atan2(point[2], math.hypot(point[0], point[1]))
+    local_north = (
+        -math.sin(local_lat) * math.cos(local_lon),
+        -math.sin(local_lat) * math.sin(local_lon),
+        math.cos(local_lat),
+    )
+    local_east = (-math.sin(local_lon), math.cos(local_lon), 0.0)
+    return normalize_bearing(math.degrees(math.atan2(
+        sum(f * e for f, e in zip(forward, local_east)),
+        sum(f * n for f, n in zip(forward, local_north)),
+    )))
+
+
+def _great_circle_frame(
+    lat: float, lon: float, bearing_rad: float, distance_m: float,
+) -> tuple[tuple[float, ...], tuple[float, ...]]:
+    """Rotate a start point and forward tangent on the spherical Earth."""
+    latitude = math.radians(lat)
+    longitude = math.radians(lon)
+    sin_lat, cos_lat = math.sin(latitude), math.cos(latitude)
+    sin_lon, cos_lon = math.sin(longitude), math.cos(longitude)
+    origin = (cos_lat * cos_lon, cos_lat * sin_lon, sin_lat)
+    north = (-sin_lat * cos_lon, -sin_lat * sin_lon, cos_lat)
+    east = (-sin_lon, cos_lon, 0.0)
+    tangent = tuple(
+        n * math.cos(bearing_rad) + e * math.sin(bearing_rad)
+        for n, e in zip(north, east)
+    )
+    angle = distance_m / EARTH_RADIUS_M
+    point = tuple(
+        o * math.cos(angle) + t * math.sin(angle)
+        for o, t in zip(origin, tangent)
+    )
+    forward = tuple(
+        -o * math.sin(angle) + t * math.cos(angle)
+        for o, t in zip(origin, tangent)
+    )
+    return point, forward
 
 
 def project_point_to_track(

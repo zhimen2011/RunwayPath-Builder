@@ -15,6 +15,10 @@ from runway_path_builder.parsers.nav_records import (
     DepartureRunwayContext,
     RunwayRecord,
 )
+from runway_path_builder.parsers.nav_diagnostics import (
+    NavDiagnosticIndex, NavRunwayLocation, NearbyAirportQuery,
+    NavQueryContext, diagnostic_from_issue,
+)
 from runway_path_builder.utils.validation import (
     normalize_airport_icao,
     normalize_runway_id,
@@ -39,17 +43,27 @@ class CsvNavParseIssue:
     error_code: str = "NAV_ROW_INVALID"
     airport_icao: str = ""
     runway_id: str = ""
+    latitude: float | None = None
+    longitude: float | None = None
 
 
 class CsvNavParser:
     """Read airport and runway information from a OneNav+ CSV export."""
 
-    def __init__(self, csv_path: str | Path):
+    def __init__(self, csv_path: str | Path, *, query_context: NavQueryContext | None = None):
         self.csv_path = require_existing_file(csv_path, "CSV 导航数据库")
         self._airports: dict[str, AirportRecord] | None = None
         self._runways: dict[str, list[RunwayRecord]] | None = None
         self._explicit_ders: dict[tuple[str, str], tuple[DerCandidateRecord, ...]] | None = None
         self._issues: list[CsvNavParseIssue] | None = None
+        self._query_context = query_context
+        self._raw_rows = None
+        self._diagnostic_index: NavDiagnosticIndex | None = None
+        self._magnetic_variation_overrides: dict[str, float] = {}
+        self._source_magnetic_variations: dict[str, float | None] = {}
+        self._runway_overrides: dict[tuple[str, str], dict[str, str]] = {}
+        self._diagnostic_resolution: dict[object, bool] = {}
+        self.data_warnings: list[str] = []
 
     def __enter__(self) -> "CsvNavParser":
         self.connect()
@@ -57,11 +71,36 @@ class CsvNavParser:
 
     def __exit__(self, exc_type: Any, exc_val: Any, exc_tb: Any) -> None:
         self.close()
+        if exc_type is None and self._query_context is not None:
+            self._query_context.validate(self.csv_path)
 
     def connect(self) -> None:
         """Load the CSV sections needed by the application."""
         if self._airports is None or self._runways is None or self._explicit_ders is None:
-            self._load()
+            if self._query_context is None:
+                self._load()
+            else:
+                snapshot = self._query_context.cached(self.csv_path, "csv", self._build_snapshot)
+                airports, runways, ders, issues, raw_rows, index, source_variations = snapshot
+                self._airports = dict(airports)
+                self._runways = {icao: list(rows) for icao, rows in runways}
+                self._explicit_ders = dict(ders)
+                self._issues = list(issues)
+                self._raw_rows = {name: list(rows) for name, rows in raw_rows}
+                self._diagnostic_index = index
+                self._source_magnetic_variations = dict(source_variations)
+
+    def _build_snapshot(self):
+        self._load()
+        return (
+            tuple(self._airports.items()),
+            tuple((icao, tuple(rows)) for icao, rows in self._runways.items()),
+            tuple(self._explicit_ders.items()), tuple(self._issues),
+            tuple((name, tuple((line, tuple(headers), tuple(row)) for line, headers, row in rows))
+                  for name, rows in self._raw_rows.items()),
+            self.diagnostic_index(),
+            tuple(self._source_magnetic_variations.items()),
+        )
 
     def close(self) -> None:
         """Release parsed CSV data."""
@@ -69,6 +108,9 @@ class CsvNavParser:
         self._runways = None
         self._explicit_ders = None
         self._issues = None
+        self._raw_rows = None
+        self._diagnostic_index = None
+        self._source_magnetic_variations.clear()
 
     def get_airport(self, icao: str) -> AirportRecord:
         """Read one airport by ICAO code."""
@@ -113,20 +155,118 @@ class CsvNavParser:
         longitude: float,
         radius_m: float,
     ) -> list[str]:
-        """Return airports with at least one loaded runway end inside the radius."""
+        """Compatibility wrapper; new callers should retain query diagnostics."""
+        return list(self.query_nearby_airports(latitude, longitude, radius_m).airport_icaos)
+
+    def query_nearby_airports(
+        self, latitude: float, longitude: float, radius_m: float,
+    ) -> NearbyAirportQuery:
+        """Keep valid row coordinates even when another field cannot be read."""
         self._ensure_loaded()
         validate_lat_lon(float(latitude), float(longitude))
         radius = float(radius_m)
         if not math.isfinite(radius) or radius < 0.0:
             raise ValueError("跑道端点搜索半径必须是大于或等于 0 的有效数字")
 
-        airport_icaos = {
-            runway.airport_icao
-            for airport_runways in self._runways_by_icao.values()
-            for runway in airport_runways
-            if haversine_m(latitude, longitude, runway.latitude, runway.longitude) <= radius
-        }
-        return sorted(airport_icaos)
+        index = self.diagnostic_index()
+        airport_icaos: set[str] = set()
+        for row in index.runway_locations:
+            if row.latitude is None or row.longitude is None:
+                continue
+            if haversine_m(latitude, longitude, row.latitude, row.longitude) <= radius:
+                try:
+                    airport_icaos.add(normalize_airport_icao(row.airport_icao))
+                except ValueError:
+                    pass
+        return NearbyAirportQuery(
+            tuple(sorted(airport_icaos)),
+            index.relevant_diagnostics(latitude, longitude, radius, airport_icaos),
+        )
+
+    def diagnostic_index(self) -> NavDiagnosticIndex:
+        if self._diagnostic_index is None:
+            self._ensure_loaded()
+            locations = []
+            for _, headers, row in _latest_runway_rows(self._raw_rows["Runways"]):
+                values = _row_dict(headers, row)
+                lat, lon = _valid_coordinates(values)
+                locations.append(NavRunwayLocation(
+                    str(values.get("Airport", "")).strip().upper(),
+                    str(values.get("Ident", "")).strip().upper(), lat, lon,
+                ))
+            self._diagnostic_index = NavDiagnosticIndex(
+                tuple(diagnostic_from_issue(issue) for issue in self._issues),
+                tuple(locations),
+            )
+        return self._diagnostic_index
+
+    def configure_overrides(
+        self, airport_icao: str, *, magnetic_variation=None,
+        runway_magnetic_bearings=None, der_elevations=None,
+    ) -> None:
+        self._ensure_loaded()
+        icao = normalize_airport_icao(airport_icao)
+        original_index = self.diagnostic_index()
+        if magnetic_variation is not None:
+            self._magnetic_variation_overrides[icao] = float(magnetic_variation)
+        for runway, bearing in (runway_magnetic_bearings or {}).items():
+            self._runway_overrides.setdefault((icao, normalize_runway_id(runway)), {})["MagBearing"] = str(bearing)
+        for departure, elevation in (der_elevations or {}).items():
+            self._runway_overrides.setdefault((icao, opposite_runway_id(departure)), {})["Elevation"] = str(elevation)
+        self._load()
+        self._diagnostic_index = original_index
+        self.data_warnings = [issue.description for issue in original_index.diagnostics if issue.airport_icao == icao]
+        self._diagnostic_resolution.clear()
+
+    def diagnostic_is_resolved(self, issue) -> bool:
+        """Revalidate the failed source line under only the supplied overrides."""
+        if issue in self._diagnostic_resolution:
+            return self._diagnostic_resolution[issue]
+        self._ensure_loaded()
+        resolved = False
+        for line_number, headers, row in self._raw_rows.get(issue.table, ()):
+            if line_number != issue.line_number:
+                continue
+            try:
+                values = _row_dict(headers, row)
+                if issue.table == "Airports":
+                    icao = str(values.get("Ident", "")).strip().upper()
+                    override = self._magnetic_variation_overrides.get(icao)
+                    if override is not None:
+                        values["MagVar"] = ("E" if override >= 0 else "W") + str(abs(override))
+                    _add_airport(list(values.values()), list(values), {})
+                    resolved = True
+                elif issue.table == "Runways":
+                    self._add_overridden_runway(values, self._airports_by_icao, {})
+                    resolved = True
+            except (KeyError, TypeError, ValueError):
+                resolved = False
+            break
+        self._diagnostic_resolution[issue] = resolved
+        return resolved
+
+    def _add_overridden_runway(
+        self,
+        values: dict[str, str],
+        airports: dict[str, AirportRecord],
+        runways: dict[str, list[RunwayRecord]],
+    ) -> None:
+        """Apply field repairs without changing a valid source true bearing."""
+        key = (str(values.get("Airport", "")).strip().upper(),
+               normalize_runway_id(values.get("Ident", "")))
+        overrides = self._runway_overrides.get(key, {})
+        values = {**values, **overrides}
+        # A manual magnetic bearing uses the current variation. Automatic rows
+        # use the source variation when available; missing/invalid source
+        # variation falls back to the supplied repair on the airport record.
+        source_variation = (
+            None if "MagBearing" in overrides
+            else self._source_magnetic_variations.get(key[0])
+        )
+        _add_runway(
+            list(values.values()), list(values), airports, runways,
+            bearing_magnetic_variation=source_variation,
+        )
 
     def get_departure_runway_context(self, icao: str, runway_id: str) -> DepartureRunwayContext:
         """Read departure runway plus the reciprocal runway used as DER."""
@@ -197,39 +337,62 @@ class CsvNavParser:
         active_table: str | None = None
         headers: list[str] = []
 
-        with self.csv_path.open("r", encoding="utf-8-sig", errors="replace", newline="") as handle:
-            for line_number, raw_row in enumerate(csv.reader(handle), start=1):
-                row = [cell.strip() for cell in raw_row]
-                if not any(row):
-                    continue
-
-                section_name = _single_cell_section_name(row)
-                if section_name is not None:
-                    pending_table = section_name if section_name in TARGET_TABLES else None
-                    active_table = None
-                    headers = []
-                    continue
-
-                if pending_table is not None:
-                    if _is_separator(row):
+        if self._raw_rows is not None:
+            rows_by_table = self._raw_rows
+        else:
+            with self.csv_path.open("r", encoding="utf-8-sig", errors="replace", newline="") as handle:
+                for line_number, raw_row in enumerate(csv.reader(handle), start=1):
+                    row = [cell.strip() for cell in raw_row]
+                    if not any(row):
                         continue
-                    headers = row
-                    active_table = pending_table
-                    pending_table = None
-                    continue
 
-                if active_table in rows_by_table:
-                    rows_by_table[active_table].append((line_number, list(headers), row))
+                    section_name = _single_cell_section_name(row)
+                    if section_name is not None:
+                        pending_table = section_name if section_name in TARGET_TABLES else None
+                        active_table = None
+                        headers = []
+                        continue
 
+                    if pending_table is not None:
+                        if _is_separator(row):
+                            continue
+                        headers = row
+                        active_table = pending_table
+                        pending_table = None
+                        continue
+
+                    if active_table in rows_by_table:
+                        rows_by_table[active_table].append((line_number, list(headers), row))
+        self._raw_rows = rows_by_table
+
+        source_airports: dict[str, AirportRecord] = {}
         for line_number, row_headers, row in rows_by_table["Airports"]:
+            # Select the source airport independently of repairs. In particular,
+            # repairing a damaged duplicate must not replace an existing valid
+            # true-bearing reference with the newly supplied magnetic variation.
             try:
-                _add_airport(row, row_headers, airports)
+                _add_airport(row, row_headers, source_airports)
+            except (KeyError, ValueError):
+                pass  # The effective-row parse below retains unresolved issues.
+            try:
+                values = _row_dict(row_headers, row)
+                icao = str(values.get("Ident", "")).strip().upper()
+                override = self._magnetic_variation_overrides.get(icao)
+                if override is not None:
+                    values["MagVar"] = ("E" if override >= 0 else "W") + str(abs(override))
+                _add_airport(list(values.values()), list(values), airports)
             except (KeyError, ValueError) as exc:
                 issues.append(_parse_issue("Airports", line_number, row_headers, row, exc))
 
-        for line_number, row_headers, row in rows_by_table["Runways"]:
+        self._source_magnetic_variations = {
+            icao: airport.magnetic_variation
+            for icao, airport in source_airports.items()
+            if airport.magnetic_variation is not None and math.isfinite(airport.magnetic_variation)
+        }
+        for line_number, row_headers, row in _latest_runway_rows(rows_by_table["Runways"]):
             try:
-                _add_runway(row, row_headers, airports, runways)
+                values = _row_dict(row_headers, row)
+                self._add_overridden_runway(values, airports, runways)
             except (KeyError, ValueError) as exc:
                 issues.append(_parse_issue("Runways", line_number, row_headers, row, exc))
 
@@ -272,10 +435,13 @@ def _add_airport(
     values = _row_dict(headers, row)
     ident = values.get("Ident", "")
     icao = normalize_airport_icao(ident)
+    latitude = parse_dms_coordinate(values["Latitude"])
+    longitude = parse_dms_coordinate(values["Longitude"])
+    validate_lat_lon(latitude, longitude)
     airports[icao] = AirportRecord(
         icao=icao,
-        latitude=parse_dms_coordinate(values["Latitude"]),
-        longitude=parse_dms_coordinate(values["Longitude"]),
+        latitude=latitude,
+        longitude=longitude,
         elevation=_optional_float(values.get("Elevation")),
         magnetic_variation=parse_magnetic_variation(values.get("MagVar", "")),
     )
@@ -286,6 +452,8 @@ def _add_runway(
     headers: list[str],
     airports: dict[str, AirportRecord],
     runways: dict[str, list[RunwayRecord]],
+    *,
+    bearing_magnetic_variation: float | None = None,
 ) -> None:
     values = _row_dict(headers, row)
     airport_icao = normalize_airport_icao(values["Airport"])
@@ -294,12 +462,18 @@ def _add_runway(
         raise ValueError(f"Runway references an unloaded airport: {airport_icao}")
     runway_id = normalize_runway_id(values["Ident"])
     elevation_ft = _optional_float(values.get("Elevation"))
+    latitude = parse_dms_coordinate(values["Latitude"])
+    longitude = parse_dms_coordinate(values["Longitude"])
+    validate_lat_lon(latitude, longitude)
     runway = RunwayRecord(
         airport_icao=airport_icao,
         runway_id=runway_id,
-        latitude=parse_dms_coordinate(values["Latitude"]),
-        longitude=parse_dms_coordinate(values["Longitude"]),
-        bearing=true_bearing_from_magnetic(float(values["MagBearing"]), airport.magnetic_variation),
+        latitude=latitude,
+        longitude=longitude,
+        bearing=true_bearing_from_magnetic(
+            float(values["MagBearing"]),
+            airport.magnetic_variation if bearing_magnetic_variation is None else bearing_magnetic_variation,
+        ),
         length_m=_optional_feet_as_meters(values.get("Length")),
         elevation_m=None if elevation_ft is None else elevation_ft * FEET_TO_METERS,
         elevation_ft=elevation_ft,
@@ -361,6 +535,21 @@ def _deduplicate_runways(runways: list[RunwayRecord]) -> list[RunwayRecord]:
     return deduplicated
 
 
+def _latest_runway_rows(rows):
+    """A damaged latest revision must not silently revive an older threshold."""
+    latest = {}
+    for line_number, headers, row in rows:
+        values = _row_dict(headers, row)
+        airport = str(values.get("Airport", "")).strip().upper()
+        raw_id = str(values.get("Ident", "")).strip().upper()
+        try:
+            runway_id = normalize_runway_id(raw_id)
+        except ValueError:
+            runway_id = f"{raw_id}@{line_number}"
+        latest[(airport, runway_id)] = (line_number, headers, row)
+    return sorted(latest.values(), key=lambda item: item[0])
+
+
 def _row_dict(headers: list[str], row: list[str]) -> dict[str, str]:
     padded_row = [*row, *([""] * max(0, len(headers) - len(row)))]
     return dict(zip(headers, padded_row))
@@ -392,7 +581,19 @@ def _parse_issue(
         code,
         airport,
         runway,
+        *_valid_coordinates(values, procedure=table == "Procedures"),
     )
+
+
+def _valid_coordinates(values, *, procedure=False) -> tuple[float | None, float | None]:
+    prefix = "Fix" if procedure else ""
+    try:
+        latitude = parse_dms_coordinate(values[prefix + "Latitude"])
+        longitude = parse_dms_coordinate(values[prefix + "Longitude"])
+        validate_lat_lon(latitude, longitude)
+        return latitude, longitude
+    except (KeyError, TypeError, ValueError):
+        return None, None
 
 
 def _der_candidate_identifiers(runway_id: str) -> set[str]:
@@ -444,12 +645,17 @@ def true_bearing_from_magnetic(magnetic_bearing: float, magnetic_variation: floa
     """Convert a magnetic bearing to true bearing using signed variation."""
     if magnetic_variation is None:
         raise ValueError("CSV 跑道磁方位缺少机场磁差，无法换算真方位")
+    if not math.isfinite(float(magnetic_bearing)) or not math.isfinite(float(magnetic_variation)):
+        raise ValueError("跑道磁方位和机场磁差必须是有效数字")
     return (float(magnetic_bearing) + float(magnetic_variation)) % 360.0
 
 
 def _optional_float(value: str | None) -> float | None:
     text = str(value or "").strip()
-    return float(text) if text else None
+    number = float(text) if text else None
+    if number is not None and not math.isfinite(number):
+        raise ValueError(f"数值必须是有限数字: {value!r}")
+    return number
 
 
 def _optional_feet_as_meters(value: str | None) -> float | None:

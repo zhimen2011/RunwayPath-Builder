@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 import shutil
 import uuid
@@ -22,6 +23,11 @@ from runway_path_builder.storage.atomic_json import (
     atomic_write_json,
     metadata_lock,
     read_json_with_recovery,
+)
+from runway_path_builder.storage.removal_recovery import (
+    commit_removal,
+    removal_message,
+    save_removal_manifest,
 )
 from runway_path_builder.utils.validation import normalize_airport_icao, normalize_runway_id
 
@@ -93,7 +99,9 @@ class EosidRouteStore:
         self.root_dir = Path(root_dir) if root_dir is not None else default_data_dir()
         self.route_dir = self.root_dir / "eosid_routes"
         self.metadata_path = self.root_dir / "eosid_routes.json"
+        self.backup_dir = self.root_dir / "eosid_route_backups"
         self._recovery_notices: list[str] = []
+        self.last_delete_message = ""
 
     def list_routes(self) -> list[StoredEosidRoute]:
         with metadata_lock(self.metadata_path):
@@ -205,13 +213,50 @@ class EosidRouteStore:
             routes.append(imported)
             try:
                 self._write_metadata(routes)
-            except Exception:
-                target.unlink(missing_ok=True)
+            except Exception as original_error:
+                # A write can raise after the atomic rename has succeeded.
+                # Never remove a file still referenced by either recoverable
+                # metadata generation, or when those references cannot be read.
+                if not self._candidate_is_unreferenced(target):
+                    raise OSError(
+                        f"EOSID 导入登记保存出现异常：{original_error}。\n"
+                        f"内部 KML 可能已登记或被备份引用，已保留：{target.resolve()}\n"
+                        f"请重新读取轨迹列表并核对登记文件：{self.metadata_path.resolve()}"
+                    ) from original_error
+                try:
+                    target.unlink(missing_ok=True)
+                except OSError as cleanup_error:
+                    raise OSError(
+                        f"EOSID 导入失败：{original_error}；未登记 KML 清理失败：{cleanup_error}。\n"
+                        f"请核对保留文件：{target.resolve()}"
+                    ) from original_error
                 raise
             return imported
 
+    def _candidate_is_unreferenced(self, target: Path) -> bool:
+        """Only discard a failed import when primary and backup agree it is unused."""
+        for path in (
+            self.metadata_path, self.metadata_path.with_name(f"{self.metadata_path.name}.bak"),
+        ):
+            if not path.exists():
+                continue
+            try:
+                payload = json.loads(path.read_text(encoding="utf-8"))
+                records = payload["routes"]
+                if not isinstance(records, list):
+                    return False
+                if any(
+                    Path(record["internal_kml_path"]).expanduser().resolve() == target.resolve()
+                    for record in records
+                ):
+                    return False
+            except (OSError, ValueError, KeyError, TypeError):
+                return False
+        return True
+
     def delete_route(self, route_id: str) -> bool:
-        """Remove one stored route and its copied KML when possible."""
+        """Remove a route registration while retaining its KML for recovery."""
+        self.last_delete_message = ""
         with metadata_lock(self.metadata_path):
             return self._delete_route_unlocked(route_id)
 
@@ -226,11 +271,25 @@ class EosidRouteStore:
                 remaining.append(route)
         if removed is None:
             return False
-        try:
-            removed.path.unlink(missing_ok=True)
-        except OSError:
-            pass
-        self._write_metadata(remaining)
+        metadata_before = self._read_metadata()
+        recovery_path, available = save_removal_manifest(
+            self.backup_dir,
+            record_key="route",
+            record=asdict(removed),
+            internal_path=removed.path,
+            metadata_before=metadata_before,
+            writer=atomic_write_json,
+        )
+        commit_removal(
+            metadata_path=self.metadata_path,
+            metadata_before=metadata_before,
+            recovery_path=recovery_path,
+            internal_path=removed.path,
+            label="EOSID 轨迹",
+            commit=lambda: self._write_metadata(remaining),
+            writer=atomic_write_json,
+        )
+        self.last_delete_message = removal_message("EOSID 轨迹", recovery_path, removed.path, available)
         return True
 
     def _read_metadata(self) -> dict:

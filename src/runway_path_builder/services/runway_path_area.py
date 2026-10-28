@@ -13,10 +13,12 @@ from runway_path_builder.parsers.nav_records import (
 )
 from runway_path_builder.services.geometry import (
     GeoPoint,
+    bearing_deg as geographic_bearing,
     destination_point,
     haversine_m,
     normalize_bearing,
     offset_point,
+    track_bearing_at,
     validate_lat_lon,
 )
 from runway_path_builder.utils.validation import (
@@ -27,6 +29,7 @@ from runway_path_builder.utils.validation import (
 
 
 EXPLICIT_DER_MATCH_TOLERANCE_M = 5.0
+KML_MAX_DEVIATION_M = 0.1
 DER_SOURCE_OPPOSITE_THRESHOLD = "opposite_threshold"
 DER_SOURCE_DISPLACEMENT_CALCULATED = "displacement_calculated"
 DER_SOURCE_EXPLICIT_WITHIN_TOLERANCE = "explicit_der_within_5m"
@@ -58,6 +61,11 @@ class PathAreaParameters:
             self.vertical_clearance_margin_m,
             "净空裕度",
         )
+        if not all(math.isfinite(value) for value in (
+            length_m, initial_half_width_m, splay_ratio, max_half_width_m,
+            step_m, climb_gradient_percent, vertical_clearance_margin_m,
+        )):
+            raise ValueError("航径区参数必须是有限的有效数字")
 
         if max_half_width_m < initial_half_width_m:
             raise ValueError("最大半宽不能小于初始半宽")
@@ -182,14 +190,9 @@ def build_runway_path_area(
     der_start = GeoPoint(lat=start_runway.latitude, lon=start_runway.longitude, distance_m=0.0)
     runway_start = _protection_start_after_clearway(der_start, bearing, clearway_length)
 
-    centerline = _build_centerline(runway_start, bearing, params.length_m, params.step_m)
-    left_boundary: list[BoundaryPoint] = []
-    right_boundary: list[BoundaryPoint] = []
-
-    for point in centerline:
-        width_m = _half_width_at(point.distance_m, params)
-        left_boundary.append(_boundary_point(point, bearing - 90.0, width_m))
-        right_boundary.append(_boundary_point(point, bearing + 90.0, width_m))
+    centerline, left_boundary, right_boundary = _build_area_boundaries(
+        runway_start, bearing, params,
+    )
 
     polygon = [*left_boundary, *reversed(right_boundary), left_boundary[0]]
 
@@ -528,6 +531,74 @@ def _protection_start_after_clearway(
         lon=point.lon,
         alt_m=der_start.alt_m,
         distance_m=0.0,
+    )
+
+
+def _build_area_boundaries(
+    start: GeoPoint,
+    bearing: float,
+    params: PathAreaParameters,
+) -> tuple[list[GeoPoint], list[BoundaryPoint], list[BoundaryPoint]]:
+    """Sample the analytic track strip, including its exact width transition."""
+    initial_points = _build_centerline(
+        start, bearing, params.length_m, min(params.step_m, 25_000.0),
+    )
+    distances = {point.distance_m for point in initial_points}
+    if params.splay_ratio > 0.0:
+        cap_at = (params.max_half_width_m - params.initial_half_width_m) / params.splay_ratio
+        if 0.0 < cap_at < params.length_m:
+            distances.add(cap_at)
+    ordered = sorted(distances)
+    samples: dict[float, tuple[GeoPoint, BoundaryPoint, BoundaryPoint]] = {}
+
+    def at(distance: float) -> tuple[GeoPoint, BoundaryPoint, BoundaryPoint]:
+        if distance not in samples:
+            point = destination_point(start.lat, start.lon, bearing, distance)
+            center = GeoPoint(point.lat, point.lon, start.alt_m, distance)
+            tangent = track_bearing_at(start, bearing, distance)
+            width = _half_width_at(distance, params)
+            samples[distance] = (
+                center,
+                _boundary_point(center, tangent - 90.0, width),
+                _boundary_point(center, tangent + 90.0, width),
+            )
+        return samples[distance]
+
+    accepted = [at(0.0)]
+
+    def append_interval(start_m: float, end_m: float, depth: int = 0) -> None:
+        first = at(start_m)
+        last = at(end_m)
+        # Use half the display allowance to leave room for coordinate
+        # serialization and errors between the quarter-point probes.
+        worst_deviation = 0.0
+        for side in (1, 2):
+            left, right = first[side], last[side]
+            chord_length = haversine_m(left.lat, left.lon, right.lat, right.lon)
+            chord_bearing = geographic_bearing(left.lat, left.lon, right.lat, right.lon)
+            for fraction in (0.25, 0.5, 0.75):
+                true_point = at(start_m + (end_m - start_m) * fraction)[side]
+                chord_point = destination_point(
+                    left.lat, left.lon, chord_bearing, chord_length * fraction,
+                )
+                worst_deviation = max(worst_deviation, haversine_m(
+                    true_point.lat, true_point.lon, chord_point.lat, chord_point.lon,
+                ))
+        if worst_deviation > KML_MAX_DEVIATION_M / 2.0:
+            midpoint = (start_m + end_m) / 2.0
+            if depth >= 30 or midpoint in (start_m, end_m):
+                raise ValueError("航径区显示边界无法达到 0.1 m 精度，请检查保护区参数")
+            append_interval(start_m, midpoint, depth + 1)
+            append_interval(midpoint, end_m, depth + 1)
+        else:
+            accepted.append(last)
+
+    for first, last in zip(ordered, ordered[1:]):
+        append_interval(first, last)
+    return (
+        [sample[0] for sample in accepted],
+        [sample[1] for sample in accepted],
+        [sample[2] for sample in accepted],
     )
 
 

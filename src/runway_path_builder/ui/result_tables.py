@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+from typing import TYPE_CHECKING
 
 from PySide6.QtCore import Qt
 from PySide6.QtGui import QBrush, QColor, QKeySequence
@@ -27,6 +28,7 @@ from runway_path_builder.services.obstacle_check import (
     NearbyAirportObstacleSearchResult,
 )
 from runway_path_builder.services.manual_result_selection import (
+    FAA_BATCH_FT_KIND,
     MANUAL_REVIEWS_COLLECTION,
     MATCHES_COLLECTION,
     NEARBY_MANUAL_FT_KIND,
@@ -35,6 +37,9 @@ from runway_path_builder.services.manual_result_selection import (
     ManualResultSelectionRef,
 )
 from runway_path_builder.ui.controls import centered_table_checkbox, table_checkbox_checked
+
+if TYPE_CHECKING:
+    from runway_path_builder.services.faa_batch import FaaBatchItem, FaaBatchResult
 
 
 METRIC_RESULT_COLUMNS = [
@@ -278,7 +283,26 @@ class ObstacleResultTable(QTableWidget):
                 [display_name, "", "", "", "", "", "", "输入错误", "", "", "", "", "", "", "", issue.message],
                 "error",
             )
+        for issue in result.skipped_runways:
+            values = [""] * len(METRIC_RESULT_COLUMNS)
+            values[1] = result.airport_icao
+            values[2] = issue.runway_id
+            values[7] = "未完成校核"
+            values[-1] = issue.message
+            self._append_result_row(values, "manual_review")
         self.scrollToTop()
+
+    def _append_search_diagnostics(self, search, display_name: str, coordinate: str = "") -> None:
+        if search.search_complete:
+            return
+        headers = MANUAL_FT_RESULT_COLUMNS if self._column_index("选择") >= 0 else METRIC_RESULT_COLUMNS
+        values = [""] * len(headers)
+        values[0] = display_name
+        if "纬度/经度(WGS84)" in headers:
+            values[headers.index("纬度/经度(WGS84)")] = coordinate
+        values[headers.index("最终判定")] = search.search_status
+        values[-1] = "；".join(search.search_warnings)
+        self._append_result_row(values, "manual_review")
 
     def show_horizontal_nearby_result(self, result: NearbyAirportHorizontalSearchResult) -> None:
         self._set_headers(MANUAL_FT_SELECTION_COLUMNS)
@@ -313,7 +337,8 @@ class ObstacleResultTable(QTableWidget):
                 ],
                 "horizontal_clear",
             )
-        if not result.matches:
+        self._append_search_diagnostics(result, display_name, coordinate_text)
+        if not result.matches and result.search_complete:
             self._append_result_row(
                 [
                     display_name,
@@ -336,6 +361,115 @@ class ObstacleResultTable(QTableWidget):
                 "outside",
             )
         self.scrollToTop()
+
+    def show_faa_batch_horizontal_result(self, batch: FaaBatchResult) -> None:
+        """Show per-ASN horizontal hits and unresolved review items."""
+        sorting = self.isSortingEnabled()
+        self.setSortingEnabled(False)
+        try:
+            self._set_headers(MANUAL_FT_SELECTION_COLUMNS)
+            self.setRowCount(0)
+            for entry in batch.items:
+                self._append_faa_batch_horizontal_rows(entry)
+                self._append_faa_batch_issue_row(entry)
+        finally:
+            self.setSortingEnabled(sorting)
+        self.scrollToTop()
+
+    def show_faa_batch_ft_result(self, batch: FaaBatchResult) -> None:
+        """Keep original batch item identity on every exportable final row."""
+        sorting = self.isSortingEnabled()
+        self.setSortingEnabled(False)
+        try:
+            self._set_headers(MANUAL_FT_SELECTION_COLUMNS)
+            self.setRowCount(0)
+            for item_index, entry in enumerate(batch.items):
+                search = entry.final_result
+                if search is None:
+                    self._append_faa_batch_horizontal_rows(entry)
+                    self._append_faa_batch_issue_row(entry)
+                    continue
+                for collection, matches in (
+                    (MATCHES_COLLECTION, search.matches),
+                    (MANUAL_REVIEWS_COLLECTION, search.manual_reviews),
+                ):
+                    for match_index, match in enumerate(matches):
+                        check = match.check
+                        self._append_result_row(
+                            [
+                                entry.asn,
+                                entry.record.website_coordinate,
+                                match.airport_icao,
+                                check.runway_id,
+                                _manual_runway_end_label(check),
+                                check.scenario_name,
+                                check.horizontal_status,
+                                check.vertical_status,
+                                check.final_status,
+                                _format_optional_number(check.height_difference_ft),
+                                _format_optional_number(check.along_track_m),
+                                _format_optional_number(check.cross_track_distance_m),
+                                check.side,
+                                _format_optional_number(check.profile_elevation_ft),
+                                _format_optional_number(check.vertical_clearance_ft),
+                                _source_database_name(match),
+                                check.final_reason,
+                            ],
+                            "manual_review" if collection == MANUAL_REVIEWS_COLLECTION
+                            else _manual_ft_check_classification(check),
+                            ManualResultSelectionRef(
+                                FAA_BATCH_FT_KIND, collection, match_index,
+                                point_index=item_index,
+                            ),
+                        )
+                self._append_faa_batch_issue_row(entry)
+        finally:
+            self.setSortingEnabled(sorting)
+        self.scrollToTop()
+
+    def _append_faa_batch_horizontal_rows(self, entry: FaaBatchItem) -> None:
+        if entry.screening is None or entry.record is None:
+            return
+        for match in entry.screening.matches:
+            check = match.check
+            self._append_result_row(
+                [
+                    entry.asn,
+                    entry.record.website_coordinate,
+                    match.airport_icao,
+                    check.runway_id,
+                    _manual_runway_end_label(check),
+                    check.scenario_name,
+                    check.horizontal_status,
+                    entry.height_status,
+                    "水平命中，待高度复核",
+                    "",
+                    _format_optional_number(check.along_track_m),
+                    _format_optional_number(check.cross_track_distance_m),
+                    check.side,
+                    "",
+                    "",
+                    _source_database_name(match),
+                    check.reason,
+                ],
+                "horizontal_clear",
+            )
+
+    def _append_faa_batch_issue_row(self, entry: FaaBatchItem) -> None:
+        if entry.record is None:
+            return
+        messages = [
+            entry.screening_error, entry.final_error, entry.warnings,
+        ]
+        reason = "；".join(dict.fromkeys(message for message in messages if message))
+        if not reason:
+            return
+        values = [""] * len(MANUAL_FT_RESULT_COLUMNS)
+        values[0] = entry.asn
+        values[1] = entry.record.website_coordinate if entry.record is not None else ""
+        values[8] = "需复核"
+        values[-1] = reason
+        self._append_result_row(values, "manual_review")
 
     def show_runway_polar_horizontal_result(self, result: ManualRunwayPolarHorizontalBatchResult) -> None:
         self._set_headers(MANUAL_FT_SELECTION_COLUMNS)
@@ -368,7 +502,10 @@ class ObstacleResultTable(QTableWidget):
                     ],
                     "horizontal_clear",
                 )
-            if not search.matches:
+            self._append_search_diagnostics(
+                search, display_name, _format_compact_dms_coordinate(point.latitude, point.longitude)
+            )
+            if not search.matches and search.search_complete:
                 self._append_result_row(
                     [
                         display_name,
@@ -422,7 +559,10 @@ class ObstacleResultTable(QTableWidget):
                     ],
                     "horizontal_clear",
                 )
-            if not search.matches:
+            self._append_search_diagnostics(
+                search, display_name, _format_compact_dms_coordinate(point.latitude, point.longitude)
+            )
+            if not search.matches and search.search_complete:
                 self._append_result_row(
                     [
                         display_name,
@@ -513,7 +653,8 @@ class ObstacleResultTable(QTableWidget):
                     review_index,
                 ),
             )
-        if not result.matches and not result.manual_reviews:
+        self._append_search_diagnostics(result, display_name, coordinate_text)
+        if not result.matches and not result.manual_reviews and result.search_complete:
             self._append_result_row(
                 [
                     display_name,
@@ -604,7 +745,10 @@ class ObstacleResultTable(QTableWidget):
                         point_index=point_index,
                     ),
                 )
-            if not search.matches and not search.manual_reviews:
+            self._append_search_diagnostics(
+                search, display_name, _format_compact_dms_coordinate(point.latitude, point.longitude)
+            )
+            if not search.matches and not search.manual_reviews and search.search_complete:
                 self._append_result_row(
                     [
                         display_name,
@@ -693,7 +837,10 @@ class ObstacleResultTable(QTableWidget):
                         point_index=point_index,
                     ),
                 )
-            if not search.matches and not search.manual_reviews:
+            self._append_search_diagnostics(
+                search, display_name, _format_compact_dms_coordinate(point.latitude, point.longitude)
+            )
+            if not search.matches and not search.manual_reviews and search.search_complete:
                 self._append_result_row(
                     [
                         display_name,
@@ -768,7 +915,8 @@ class ObstacleResultTable(QTableWidget):
                 ],
                 "manual_review",
             )
-        if not result.matches and not result.manual_reviews:
+        self._append_search_diagnostics(result, display_name)
+        if not result.matches and not result.manual_reviews and result.search_complete:
             self._append_result_row(
                 [
                     display_name,

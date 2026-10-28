@@ -29,12 +29,14 @@ def metadata_lock(path: Path) -> Iterator[None]:
         path.parent.mkdir(parents=True, exist_ok=True)
         lock_path = path.with_name(f"{path.name}.lock")
         with lock_path.open("a+b") as lock_file:
-            lock_file.seek(0)
-            if lock_file.tell() == 0:
-                lock_file.write(b"0")
-                lock_file.flush()
             _lock_file(lock_file)
             try:
+                # Initialize under the lock so concurrent first users cannot
+                # both append a marker. Existing lock files are never shrunk.
+                lock_file.seek(0, os.SEEK_END)
+                if lock_file.tell() == 0:
+                    lock_file.write(b"0")
+                    lock_file.flush()
                 yield
             finally:
                 _unlock_file(lock_file)
